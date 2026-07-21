@@ -11,6 +11,7 @@ import param_naming
 from ga4_common import (
     collected_events_path,
     custom_definitions_path,
+    sibling_script,
     taxonomy_json_path,
 )
 
@@ -187,7 +188,7 @@ def _classify_section(pairs, registry, scope_filter):
 _REGISTRY_HINT = {
     "available": False,
     "hint": ("No custom definition status found. Run this first:\n"
-             "  .ga4/venv/bin/python .claude/skills/ga-taxonomy/scripts/custom_dims.py fetch"),
+             f"  .ga4/venv/bin/python {sibling_script('ga-taxonomy', 'custom_dims.py')} fetch"),
 }
 
 

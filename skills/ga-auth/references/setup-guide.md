@@ -1,5 +1,8 @@
 # Setup Guide (Python venv)
 
+`{SKILLS_DIR}` = the directory these ga skills are installed in (the parent of this skill's
+directory; `.claude/skills` in a Claude Code project). Substitute the actual path.
+
 The GA4 libraries can conflict with protobuf in the global environment, so we use an isolated venv.
 The gcloud CLI is **not required.**
 
@@ -10,14 +13,14 @@ ga-auth's, the taxonomy skill's (ga-taxonomy) Google Sheets/xlsx path later fail
 
 ```bash
 python3 -m venv .ga4/venv
-.ga4/venv/bin/pip install -r .claude/skills/ga-auth/requirements.txt
-.ga4/venv/bin/pip install -r .claude/skills/ga-taxonomy/requirements.txt
-.ga4/venv/bin/pip install -r .claude/skills/ga-use/requirements.txt
+.ga4/venv/bin/pip install -r {SKILLS_DIR}/ga-auth/requirements.txt
+.ga4/venv/bin/pip install -r {SKILLS_DIR}/ga-taxonomy/requirements.txt
+.ga4/venv/bin/pip install -r {SKILLS_DIR}/ga-use/requirements.txt
 ```
 
 Verify — you're ready once the status check reports `deps_ready: true` (run with the system `python3`):
 ```bash
-python3 .claude/skills/ga-auth/scripts/ga4_status.py
+python3 {SKILLS_DIR}/ga-auth/scripts/ga4_status.py
 ```
 If `deps_ready` is `false`, just run the `deps_fix` command that comes with it.
 If it's `null`, the check itself failed (the venv's Python may be broken), so recreate the venv.
@@ -25,7 +28,7 @@ If it's `null`, the check itself failed (the venv's Python may be broken), so re
 ## 2. Log In (marketer)
 Place the `oauth_client.json` you received from the administrator at `.ga4/oauth_client.json`, then:
 ```bash
-.ga4/venv/bin/python .claude/skills/ga-auth/scripts/ga4_login.py
+.ga4/venv/bin/python {SKILLS_DIR}/ga-auth/scripts/ga4_login.py
 ```
 When the browser opens, log in with a Google account that has GA4 access → **Allow**.
 The token is saved to `.ga4/token.json` and refreshed automatically afterward.
@@ -37,7 +40,7 @@ The token is saved to `.ga4/token.json` and refreshed automatically afterward.
 
 ## 3. Verify the property connection
 ```bash
-.ga4/venv/bin/python .claude/skills/ga-auth/scripts/ga4_admin.py list-properties
+.ga4/venv/bin/python {SKILLS_DIR}/ga-auth/scripts/ga4_admin.py list-properties
 ```
 It's working if this prints your GA4 properties as JSON.
 

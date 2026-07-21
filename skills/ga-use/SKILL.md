@@ -31,13 +31,15 @@ Not: "token.json is missing. Log in first with the ga-auth skill."
 
 ## Interpreter Rules
 - `ga4_query.py`, `ga4_realtime.py`, `ga4_pivot.py`, `ga4_cohort.py`, `ga4_funnel.py`, `ga4_metadata.py`: **must run with `.ga4/venv/bin/python`** (requires google-analytics-data)
-- All script paths are relative to `.claude/skills/ga-use/scripts/`; run commands from the project root.
+- `{SKILLS_DIR}` = the directory these ga skills are installed in — the parent of this skill's
+  directory (`.claude/skills` in a Claude Code project; other agents use their own location).
+  Substitute the actual path. Run commands from the project root.
 
 ## Step 0: Status Check (always first)
 Check `.ga4/` to decide where to enter:
 - Does `config.json` (`property_id`) + `token.json` exist? If not, guide the user to **connect
   with the ga-auth skill first**.
-- Are the libraries ready? If `deps_ready` from `python3 .claude/skills/ga-auth/scripts/ga4_status.py`
+- Are the libraries ready? If `deps_ready` from `python3 {SKILLS_DIR}/ga-auth/scripts/ga4_status.py`
   is `false`, **this skill runs the accompanying `deps_fix` command itself** ("I'll install the
   libraries this analysis needs") and re-checks before proceeding — don't ask the marketer to
   run pip. If `null`, the check itself failed; don't assume the deps are missing, just proceed.
@@ -81,11 +83,11 @@ Check `.ga4/` to decide where to enter:
    (`taxonomy.md`, or the queried event list if there was none).
 4. If dimensions/metrics are uncertain, query the metadata:
    ```bash
-   .ga4/venv/bin/python .claude/skills/ga-use/scripts/ga4_metadata.py get-metadata
+   .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_metadata.py get-metadata
    ```
 5. Build the extended JSON spec and query (format in `references/analysis-guide.md`):
    ```bash
-   echo '<request JSON>' | .ga4/venv/bin/python .claude/skills/ga-use/scripts/ga4_query.py
+   echo '<request JSON>' | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_query.py
    ```
 6. Refine the result into a table or summary and answer. On an empty result or error,
    work around it per the retry loop in `references/analysis-recipes.md`.
@@ -120,7 +122,7 @@ The audience is **non-technical marketers**:
 Use `ga4_realtime.py` for realtime questions like "who's on the site right now" or "what
 just happened" (a separate endpoint):
 ```bash
-echo '<request JSON>' | .ga4/venv/bin/python .claude/skills/ga-use/scripts/ga4_realtime.py
+echo '<request JSON>' | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_realtime.py
 ```
 - `minute_ranges` can narrow the window (omit for the last 30 minutes).
 - Realtime has a **limited set of valid dimensions/metrics** (country, deviceCategory,
@@ -134,7 +136,7 @@ echo '<request JSON>' | .ga4/venv/bin/python .claude/skills/ga-use/scripts/ga4_r
 Use `ga4_pivot.py` for two-or-more-axis crosstab analysis, like "by country × device" or
 "cross-tabulated by channel and device":
 ```bash
-echo '<request JSON>' | .ga4/venv/bin/python .claude/skills/ga-use/scripts/ga4_pivot.py
+echo '<request JSON>' | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_pivot.py
 ```
 - Each item in the `pivots` array is one axis (`field_names`, `limit`, `order_bys`,
   `metric_aggregations`). Axis dimensions must also be listed in the top-level `dimensions`.
@@ -155,7 +157,7 @@ echo '<request JSON>' | .ga4/venv/bin/python .claude/skills/ga-use/scripts/ga4_p
 Use `ga4_cohort.py` for retention questions like "how many of the users who signed up in
 the first week of June come back, week by week":
 ```bash
-echo '<request JSON>' | .ga4/venv/bin/python .claude/skills/ga-use/scripts/ga4_cohort.py
+echo '<request JSON>' | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_cohort.py
 ```
 Shorthand (single-cohort) example:
 ```json
@@ -185,7 +187,7 @@ Shorthand (single-cohort) example:
 Use `ga4_funnel.py` for ordered-step analysis like "step-by-step conversion/drop-off from
 page_view → add_to_cart → purchase":
 ```bash
-echo '<request JSON>' | .ga4/venv/bin/python .claude/skills/ga-use/scripts/ga4_funnel.py
+echo '<request JSON>' | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_funnel.py
 ```
 Shorthand example:
 ```json

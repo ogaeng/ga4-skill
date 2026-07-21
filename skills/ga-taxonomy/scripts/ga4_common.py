@@ -71,6 +71,24 @@ def load_config():
     return data
 
 
+def _skills_root() -> Path:
+    return Path(__file__).resolve().parent.parent.parent
+
+
+def sibling_script(skill: str, script: str) -> str:
+    """Displayable path of a (sibling) skill's script for user-facing hints.
+
+    Resolved from this file's location so hints stay correct wherever the
+    skills are installed (.claude/skills, .agents/skills, ...). Relative to
+    cwd when possible — commands are run from the project root.
+    """
+    p = _skills_root() / skill / "scripts" / script
+    try:
+        return str(p.relative_to(Path.cwd()))
+    except ValueError:
+        return str(p)
+
+
 RELOGIN_HINT = (
     "Your token may be expired or missing a required scope. Log in again with "
     "the ga-auth skill.\n"
@@ -98,7 +116,7 @@ QUOTA_HINT = (
 INVALID_FIELD_HINT = (
     "The request contains metric or dimension names that do not exist. Check the\n"
     "available names:\n"
-    "  .ga4/venv/bin/python .claude/skills/ga-use/scripts/ga4_metadata.py get-metadata\n"
+    f"  .ga4/venv/bin/python {sibling_script('ga-use', 'ga4_metadata.py')} get-metadata\n"
     "Display names in the GA4 UI differ from API names (for example, 'Conversions'\n"
     "in the UI is keyEvents in the API)."
 )
@@ -107,7 +125,7 @@ COHORT_MISUSE_HINT = (
     "Cohort-prefixed metrics (cohortActiveUsers and friends) work only in cohort\n"
     "reports.\n"
     "For retention analysis, use ga4_cohort.py:\n"
-    "  echo '<cohort spec>' | .ga4/venv/bin/python .claude/skills/ga-use/scripts/ga4_cohort.py\n"
+    f"  echo '<cohort spec>' | .ga4/venv/bin/python {sibling_script('ga-use', 'ga4_cohort.py')}\n"
     "For an ordinary query, switch to a regular metric such as activeUsers or\n"
     "totalUsers."
 )
@@ -121,7 +139,7 @@ DATE_RANGE_HINT = (
 GENERIC_HINT = (
     "The error message above often states the cause directly, so read it first.\n"
     "If it looks like an authentication or connection problem, run a status check:\n"
-    "  python3 .claude/skills/ga-auth/scripts/ga4_status.py"
+    f"  python3 {sibling_script('ga-auth', 'ga4_status.py')}"
 )
 
 

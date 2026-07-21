@@ -40,11 +40,13 @@ The audience is **non-technical marketers**. Most have never touched GCP or OAut
 ## Interpreter Rules
 - `ga4_status.py`, `ga4_auth.py`: can run with the system `python3` (stdlib only)
 - `ga4_login.py`, `ga4_admin.py`: **must run with `.ga4/venv/bin/python`** (requires the GA4 and oauthlib libraries)
-- All script paths are relative to `.claude/skills/ga-auth/scripts/`; run commands from the project root.
+- `{SKILLS_DIR}` = the directory these ga skills are installed in — the parent of this skill's
+  directory (`.claude/skills` in a Claude Code project; other agents use their own location).
+  Substitute the actual path. Run commands from the project root.
 
 ## Step 1: Status Check (always first)
 ```bash
-python3 .claude/skills/ga-auth/scripts/ga4_status.py
+python3 {SKILLS_DIR}/ga-auth/scripts/ga4_status.py
 ```
 Use the output JSON to decide which step to enter:
 
@@ -85,7 +87,7 @@ Then check the user's starting point:
 
 Then run it (this blocks until the browser flow completes, so use a generous timeout):
 ```bash
-.ga4/venv/bin/python .claude/skills/ga-auth/scripts/ga4_login.py
+.ga4/venv/bin/python {SKILLS_DIR}/ga-auth/scripts/ga4_login.py
 ```
 `ok:true` means `.ga4/token.json` was created. `ok:false` means you should explain the error's hint in the user's language (Internal setting, test user, bypassing the warning) and retry.
 
@@ -94,13 +96,13 @@ Then run it (this blocks until the browser flow completes, so use a generous tim
 ## Step 4: Select a Property
 1. Fetch the property list:
    ```bash
-   .ga4/venv/bin/python .claude/skills/ga-auth/scripts/ga4_admin.py list-properties
+   .ga4/venv/bin/python {SKILLS_DIR}/ga-auth/scripts/ga4_admin.py list-properties
    ```
 2. Present it grouped by account for readability, and have the user pick which property to use. If there are many, summarize counts per account and have them pick a representative property.
 3. **If the list is empty (`[]`)** — authentication succeeded, but this account has no accessible GA4 properties. The most common cause is **logging in with the wrong account**. Confirm the account has GA4 access, and if needed, **log in again** with the correct account (see the re-login note below).
 4. Save the selection:
    ```bash
-   python3 .claude/skills/ga-auth/scripts/ga4_auth.py save-property <PROPERTY_ID> --name "<NAME>" --account "<ACCOUNT>"
+   python3 {SKILLS_DIR}/ga-auth/scripts/ga4_auth.py save-property <PROPERTY_ID> --name "<NAME>" --account "<ACCOUNT>"
    ```
 
 ### Re-login to switch accounts

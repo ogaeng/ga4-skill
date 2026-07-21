@@ -51,8 +51,9 @@ The audience is **non-technical marketers**. Follow these rules:
 - `sheets_reader.py`: **must run with `.ga4/venv/bin/python`** (requires the Google Sheets API)
 - `custom_dims.py`: **must run with `.ga4/venv/bin/python`** (fetches metadata)
 - `param_naming.py`: system `python3` (stdlib; a library module, not run directly)
-- All script paths are relative to `.claude/skills/ga-taxonomy/scripts/`; run commands from
-  the project root.
+- `{SKILLS_DIR}` = the directory these ga skills are installed in — the parent of this skill's
+  directory (`.claude/skills` in a Claude Code project; other agents use their own location).
+  Substitute the actual path. Run commands from the project root.
 
 ## Step 0: Status Check (always first)
 Check `.ga4/` to pick a scenario:
@@ -66,7 +67,7 @@ the ga-auth skill first**.
 **Check library readiness** (the Google Sheets/xlsx paths die with `No module named ...` if
 this is blocked):
 ```bash
-python3 .claude/skills/ga-auth/scripts/ga4_status.py
+python3 {SKILLS_DIR}/ga-auth/scripts/ga4_status.py
 ```
 If `deps_ready` is `false` and `missing_packages` includes `ga-taxonomy`, **run the
 accompanying `deps_fix` command yourself** (explain in one line: "I'll install the libraries
@@ -76,7 +77,7 @@ needed to read the taxonomy sheet"), re-check, then proceed. Don't ask the marke
 1. Get the input — a **Google Sheets URL** or a **local xlsx/csv path**.
 2. Parse it (same command for both; a URL requires the venv python):
    ```bash
-   .ga4/venv/bin/python .claude/skills/ga-taxonomy/scripts/parse_taxonomy.py "<URL or file path>"
+   .ga4/venv/bin/python {SKILLS_DIR}/ga-taxonomy/scripts/parse_taxonomy.py "<URL or file path>"
    ```
    - `ok:true` creates `.ga4/taxonomy.json`/`taxonomy.md`.
    - **If `replaced` is present, an existing taxonomy was replaced.** If
@@ -89,8 +90,8 @@ needed to read the taxonomy sheet"), re-check, then proceed. Don't ask the marke
      - To roll back, **don't copy files by hand** — use the command below (it rolls back the
        json and md together):
        ```bash
-       python3 .claude/skills/ga-taxonomy/scripts/taxonomy_restore.py            # list generations
-       python3 .claude/skills/ga-taxonomy/scripts/taxonomy_restore.py -g latest  # roll back
+       python3 {SKILLS_DIR}/ga-taxonomy/scripts/taxonomy_restore.py            # list generations
+       python3 {SKILLS_DIR}/ga-taxonomy/scripts/taxonomy_restore.py -g latest  # roll back
        ```
        Use the `event_count` in the list to decide with the user which generation to go to.
        The state right before rolling back is also backed up as `undo_backup`, so even
@@ -124,11 +125,11 @@ needed to read the taxonomy sheet"), re-check, then proceed. Don't ask the marke
 ## Scenario B: Empty state + GA4 is already collecting data (draft it back)
 1. Confirm the connection (guide to ga-auth if missing). Fetch live data:
    ```bash
-   .ga4/venv/bin/python .claude/skills/ga-taxonomy/scripts/ga4_events.py list --days 30
+   .ga4/venv/bin/python {SKILLS_DIR}/ga-taxonomy/scripts/ga4_events.py list --days 30
    ```
 2. Draft a CSV from it:
    ```bash
-   python3 .claude/skills/ga-taxonomy/scripts/taxonomy_draft.py
+   python3 {SKILLS_DIR}/ga-taxonomy/scripts/taxonomy_draft.py
    ```
    Creates `.ga4/taxonomy_draft.csv`. Auto-collected events have their description filled
    in; custom events get `(Uncategorized)` and blanks.
@@ -147,15 +148,15 @@ needed to read the taxonomy sheet"), re-check, then proceed. Don't ask the marke
 ## Scenario D: Reconcile against live data (taxonomy + connection both present)
 1. Fetch live data (again if the cache is stale):
    ```bash
-   .ga4/venv/bin/python .claude/skills/ga-taxonomy/scripts/ga4_events.py list --days 30
+   .ga4/venv/bin/python {SKILLS_DIR}/ga-taxonomy/scripts/ga4_events.py list --days 30
    ```
 2. Fetch the custom definition (custom dimension/metric) status:
    ```bash
-   .ga4/venv/bin/python .claude/skills/ga-taxonomy/scripts/custom_dims.py fetch
+   .ga4/venv/bin/python {SKILLS_DIR}/ga-taxonomy/scripts/custom_dims.py fetch
    ```
 3. Build the reconciliation report:
    ```bash
-   python3 .claude/skills/ga-taxonomy/scripts/taxonomy_diff.py
+   python3 {SKILLS_DIR}/ga-taxonomy/scripts/taxonomy_diff.py
    ```
 4. Explain the result in human-friendly terms.
 

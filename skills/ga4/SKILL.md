@@ -36,8 +36,10 @@ The audience is **non-technical marketers**:
 - Don't ask the marketer for JSON or commands. The skill handles file placement and command execution.
 
 ## Step 1: Status Check (always first)
+`{SKILLS_DIR}` = the directory these ga skills are installed in — the parent of this skill's
+directory (`.claude/skills` in a Claude Code project). Substitute the actual path.
 ```bash
-python3 .claude/skills/ga4/scripts/ga_journey.py
+python3 {SKILLS_DIR}/ga4/scripts/ga_journey.py
 ```
 **Always run the command from the project root** — both the script path and the default `.ga4`
 location assume this, so running it from a subdirectory silently produces an all-false diagnosis

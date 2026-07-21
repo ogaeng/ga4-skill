@@ -1,5 +1,8 @@
 # Analysis Guide (Data API runReport)
 
+`{SKILLS_DIR}` = the directory these ga skills are installed in (the parent of this skill's
+directory; `.claude/skills` in a Claude Code project). Substitute the actual path.
+
 ## Request spec format
 `ga4_query.py` takes the following JSON via stdin or a `--input` file. All fields are optional; omitted ones use their default behavior.
 
@@ -164,11 +167,11 @@ Ascending order if `desc` is omitted. Top-N = `order_bys` (desc) combined with `
 ```bash
 # Top 10 events by count
 echo '{"dimensions":["eventName"],"metrics":["eventCount"],"order_bys":[{"metric":"eventCount","desc":true}],"limit":10}' \
-  | .ga4/venv/bin/python .claude/skills/ga-use/scripts/ga4_query.py
+  | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_query.py
 
 # Last 7 days vs previous 7 days event count comparison
 echo '{"metrics":["eventCount"],"date_ranges":[{"start_date":"7daysAgo","end_date":"today"},{"start_date":"14daysAgo","end_date":"8daysAgo"}]}' \
-  | .ga4/venv/bin/python .claude/skills/ga-use/scripts/ga4_query.py
+  | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_query.py
 ```
 
 ## Principles
@@ -200,7 +203,7 @@ echo '{"metrics":["eventCount"],"date_ranges":[{"start_date":"7daysAgo","end_dat
 ```bash
 # Active users by country in the last 30 minutes
 echo '{"dimensions":["country"],"metrics":["activeUsers"],"order_bys":[{"metric":"activeUsers","desc":true}]}' \
-  | .ga4/venv/bin/python .claude/skills/ga-use/scripts/ga4_realtime.py
+  | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_realtime.py
 ```
 
 ## Pivot (cross-tab) report (runPivotReport)
@@ -238,11 +241,11 @@ Request spec:
 ```bash
 # Country x device cross-tab, top 10 countries by count + country subtotal
 echo '{"dimensions":["country","deviceCategory"],"metrics":["eventCount"],"pivots":[{"field_names":["country"],"limit":10,"order_bys":[{"metric":"eventCount","desc":true}],"metric_aggregations":["TOTAL"]},{"field_names":["deviceCategory"],"limit":5}]}' \
-  | .ga4/venv/bin/python .claude/skills/ga-use/scripts/ga4_pivot.py
+  | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_pivot.py
 
 # Compare the last two periods per event (dateRange goes only in the last pivot axis, not in dimensions)
 echo '{"dimensions":["eventName"],"metrics":["eventCount"],"date_ranges":[{"start_date":"14daysAgo","end_date":"8daysAgo"},{"start_date":"7daysAgo","end_date":"today"}],"pivots":[{"field_names":["eventName"],"limit":10,"order_bys":[{"metric":"eventCount","desc":true}]},{"field_names":["dateRange"],"limit":2}]}' \
-  | .ga4/venv/bin/python .claude/skills/ga-use/scripts/ga4_pivot.py
+  | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_pivot.py
 ```
 
 ## Cohort (retention) report (runReport + cohort_spec)
@@ -320,7 +323,7 @@ Only `cohort`-prefixed metrics are allowed (a general metric like `eventCount` i
 ```bash
 # Users who signed up in weeks 1-4 of June, retention (active users) at 0-4 weeks after signup
 echo '{"granularity":"WEEKLY","date_range":{"start_date":"2026-06-01","end_date":"2026-06-28"},"offsets":{"start":0,"end":4}}' \
-  | .ga4/venv/bin/python .claude/skills/ga-use/scripts/ga4_cohort.py
+  | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_cohort.py
 ```
 
 ## Funnel (conversion/drop-off) report (runFunnelReport, v1alpha)
@@ -384,7 +387,7 @@ is explained and it's blocked):
 ```bash
 # page_view -> add_to_cart -> purchase funnel, broken down by device
 echo '{"steps":[{"name":"Page view","event_name":"page_view"},{"name":"Add to cart","event_name":"add_to_cart"},{"name":"Purchase","event_name":"purchase"}],"date_ranges":[{"start_date":"28daysAgo","end_date":"today"}],"funnel_breakdown":{"dimension":"deviceCategory","limit":5}}' \
-  | .ga4/venv/bin/python .claude/skills/ga-use/scripts/ga4_funnel.py
+  | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_funnel.py
 ```
 
 ## Common output keys

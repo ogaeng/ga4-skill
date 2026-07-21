@@ -78,9 +78,28 @@ def _venv_dir():
     return ga4_dir() / "venv"
 
 
+def _skills_root():
+    # The installed skills root (the parent of this skill's directory), resolved
+    # from this file's location so fix commands stay correct wherever the skills
+    # are installed (.claude/skills, .agents/skills, ...). The local import keeps
+    # the replicated block self-contained across both host files.
+    from pathlib import Path
+    return Path(__file__).resolve().parent.parent.parent
+
+
+def _display_path(p) -> str:
+    # Paths in fix commands: relative to cwd when possible (commands are run
+    # from the project root), absolute otherwise.
+    from pathlib import Path
+    try:
+        return str(p.relative_to(Path.cwd()))
+    except ValueError:
+        return str(p)
+
+
 def _pip_command(skill: str) -> str:
     return (f"{_venv_dir() / 'bin' / 'pip'} install -r "
-            f".claude/skills/{skill}/requirements.txt")
+            f"{_display_path(_skills_root() / skill / 'requirements.txt')}")
 
 
 def _probe_missing(venv_python):

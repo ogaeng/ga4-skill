@@ -52,9 +52,10 @@ environment variable). **Add `.ga4/` to your `.gitignore` — it contains auth t
 
 ## Notes
 
-- Primarily tested with **Claude Code** (skills install to `.claude/skills/`, which is
-  the layout the SKILL.md commands assume). On agents that install skills elsewhere,
-  ask the agent to adjust script paths to the installed skill directory.
+- Location-independent: commands in the skill docs use a `{SKILLS_DIR}` placeholder and
+  scripts resolve sibling-skill paths from their own installed location, so the skills
+  work wherever your agent installs them (`.claude/skills`, `.agents/skills`, ...).
+  Most heavily tested with **Claude Code**.
 - All API access is **read-only** (`analytics.readonly` + `spreadsheets.readonly`).
 
 ## 한국어 안내

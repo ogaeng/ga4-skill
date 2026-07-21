@@ -1,5 +1,8 @@
 # Event Taxonomy Write-up & Upload Guide
 
+`{SKILLS_DIR}` = the directory these ga skills are installed in (the parent of this skill's
+directory; `.claude/skills` in a Claude Code project). Substitute the actual path.
+
 ## 1. Format
 The taxonomy can be provided as a **Google Sheets URL**, **Excel (xlsx)**, or **CSV
 (UTF-8)**. The operational template (`assets/taxonomy_template.xlsx`) has two sheets.
@@ -34,16 +37,16 @@ reprocesses.
 ## 4. Upload (parse)
 ```bash
 # Google Sheets URL (the sheet must be shared with the logged-in account)
-.ga4/venv/bin/python .claude/skills/ga-taxonomy/scripts/parse_taxonomy.py "https://docs.google.com/spreadsheets/d/<ID>/edit"
+.ga4/venv/bin/python {SKILLS_DIR}/ga-taxonomy/scripts/parse_taxonomy.py "https://docs.google.com/spreadsheets/d/<ID>/edit"
 # Local file (csv = system python3, xlsx = venv)
-.ga4/venv/bin/python .claude/skills/ga-taxonomy/scripts/parse_taxonomy.py <file-path>
+.ga4/venv/bin/python {SKILLS_DIR}/ga-taxonomy/scripts/parse_taxonomy.py <file-path>
 ```
 On success, creates `.ga4/taxonomy.json`/`taxonomy.md`. If Google Sheets access fails with
 a permission error, re-login via ga-auth (granting spreadsheet permission).
 
 ## 5. Reconcile against live data / draft one back
 ```bash
-.ga4/venv/bin/python .claude/skills/ga-taxonomy/scripts/ga4_events.py list --days 30
-python3 .claude/skills/ga-taxonomy/scripts/taxonomy_diff.py     # taxonomy (GA4 event name) <-> live data
-python3 .claude/skills/ga-taxonomy/scripts/taxonomy_draft.py    # live data -> draft CSV (8 columns)
+.ga4/venv/bin/python {SKILLS_DIR}/ga-taxonomy/scripts/ga4_events.py list --days 30
+python3 {SKILLS_DIR}/ga-taxonomy/scripts/taxonomy_diff.py     # taxonomy (GA4 event name) <-> live data
+python3 {SKILLS_DIR}/ga-taxonomy/scripts/taxonomy_draft.py    # live data -> draft CSV (8 columns)
 ```
