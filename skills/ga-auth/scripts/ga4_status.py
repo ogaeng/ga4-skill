@@ -1,0 +1,177 @@
+"""Prints oauth_client/token/property status as JSON.
+
+Does not import the GA4 library, so it can always run without the venv.
+token_present is a lightweight check: it only looks at whether token.json
+exists and contains a refresh_token. Actual token validity is confirmed at the
+first API call, and refreshed automatically on expiry.
+Only the venv dependency check calls the venv python, as a subprocess — this
+process itself uses only the standard library.
+"""
+import json
+import subprocess
+
+from ga4_common import (
+    ga4_dir,
+    has_stored_token,
+    load_config,
+    oauth_client_path,
+)
+
+
+# --- 8< --- dependency readiness check (replicated block starts) ---------------
+# This block is replicated BYTE-FOR-BYTE in ga-auth/scripts/ga4_status.py and
+# ga4/scripts/ga_journey.py. This repository keeps no shared package across
+# skills (ga4_common.py follows the same convention). If you change one copy,
+# change the other to match so the two stay diff-clean.
+#
+# Uses only the standard library. Do not import the packages being checked in
+# this process — if the code that diagnoses whether the venv is empty depended
+# on the venv itself, the diagnosis would be impossible.
+# Instead, it asks by running the venv python as a subprocess exactly once.
+
+# The actual top-level module name each skill imports (the import name, not the
+# distribution package name). The ga4 skill uses only the standard library, so
+# it has nothing to check.
+SKILL_DEPS = {
+    "ga-auth": [
+        "google.analytics.data_v1beta",
+        "google.analytics.admin",
+        "google_auth_oauthlib",
+    ],
+    "ga-taxonomy": [
+        "google.analytics.data_v1beta",
+        "googleapiclient",
+        "openpyxl",
+    ],
+    "ga-use": ["google.analytics.data_v1beta"],
+}
+
+_PROBE = """
+import importlib, json, warnings
+warnings.simplefilter("ignore")
+
+
+def _ok(name):
+    try:
+        importlib.import_module(name)
+        return True
+    except Exception:
+        return False
+
+
+out = {}
+for skill, names in json.loads(%r).items():
+    out[skill] = [n for n in names if not _ok(n)]
+print(json.dumps(out))
+"""
+
+# Keeps a broken venv from holding the diagnosis hostage. The normal path takes
+# well under a second.
+_PROBE_TIMEOUT = 30
+
+
+def _venv_dir():
+    # Even when the location has been moved via GA4_DIR, the fix command must
+    # point at the actual venv. It used to be hardcoded to ".ga4/venv", which
+    # created a dead end: install to the real location, re-check, and it would
+    # still come back false.
+    return ga4_dir() / "venv"
+
+
+def _pip_command(skill: str) -> str:
+    return (f"{_venv_dir() / 'bin' / 'pip'} install -r "
+            f".claude/skills/{skill}/requirements.txt")
+
+
+def _probe_missing(venv_python):
+    """Runs the venv python as a subprocess once to get each skill's list of missing modules.
+
+    A failed run, a timeout, or unparseable output all come back as None (cannot
+    tell). Reporting something as "missing" when we couldn't actually confirm it
+    sends the marketer off to reinstall for no reason — it's always safer to say
+    we don't know when we don't.
+    """
+    try:
+        proc = subprocess.run(
+            [str(venv_python), "-c", _PROBE % json.dumps(SKILL_DEPS)],
+            capture_output=True,
+            text=True,
+            timeout=_PROBE_TIMEOUT,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        data = json.loads(proc.stdout)
+    except Exception:
+        return None
+    if not isinstance(data, dict) or set(data) != set(SKILL_DEPS):
+        return None
+    for names in data.values():
+        if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+            return None
+    return data
+
+
+def _venv_setup_command() -> str:
+    """The fix when the venv itself doesn't exist — from creation through installing all skills."""
+    lines = [f"python3 -m venv {_venv_dir()}"]
+    lines += [_pip_command(s) for s in sorted(SKILL_DEPS)]
+    return "\n".join(lines)
+
+
+def dependency_status(venv_python) -> dict:
+    """Builds the dependency keys to append to the status JSON (does not touch what venv_present means).
+
+    - If the venv python doesn't exist: deps_ready=False, plus a deps_fix that
+      starts from creating the venv. This used to just return an empty dict on
+      the theory that "venv_present already says so" — but the consumer (the
+      skill's SKILL.md) branches on deps_ready alone. So when the key
+      disappeared entirely, no rule fired, and the skill ended up just running
+      `.ga4/venv/bin/python` and showing the marketer a raw shell error
+      (observed in practice: "no such file or directory"). One field should
+      carry the whole truth.
+    - If we can't tell: {"deps_ready": None}. Simply omitting the key would
+      read as "everything's fine", so null explicitly says "we couldn't check".
+    """
+    if not venv_python.exists():
+        return {
+            "deps_ready": False,
+            "missing_packages": dict(SKILL_DEPS),
+            "deps_fix": _venv_setup_command(),
+        }
+    missing = _probe_missing(venv_python)
+    if missing is None:
+        return {"deps_ready": None}
+    short = {skill: names for skill, names in missing.items() if names}
+    if not short:
+        return {"deps_ready": True}
+    return {
+        "deps_ready": False,
+        "missing_packages": short,
+        "deps_fix": "\n".join(_pip_command(s) for s in sorted(short)),
+    }
+# --- >8 --- dependency readiness check (replicated block ends) -----------------------------
+
+
+def build_status() -> dict:
+    cfg = load_config() or {}
+    venv_python = ga4_dir() / "venv" / "bin" / "python"
+    status = {
+        "oauth_client_present": oauth_client_path().exists(),
+        "token_present": has_stored_token(),
+        "property_configured": bool(cfg.get("property_id")),
+        "property_id": cfg.get("property_id"),
+        "venv_present": venv_python.exists(),
+    }
+    status.update(dependency_status(venv_python))
+    return status
+
+
+def main():
+    print(json.dumps(build_status(), ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

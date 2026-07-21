@@ -1,0 +1,212 @@
+---
+name: ga-use
+description: Use when the user wants to analyze or query GA4 (Google Analytics 4) data — event counts, users, sessions, page views, top-N rankings, filtering by dimension/metric, and period-over-period comparisons via the Data API runReport. Consumes .ga4/config.json + token.json from the ga-auth skill and optionally .ga4/taxonomy.md from ga-taxonomy.
+---
+
+# GA4 Analysis & Query Skill (ga-use)
+
+Answers a marketer's natural-language analysis request with a GA4 Data API report.
+Deterministic work is done by the Python in `scripts/`; you handle the request-to-query
+mapping and the interpretation of results.
+
+## Language
+Respond in the user's language. If the user writes in Korean, answer in Korean;
+if in English, answer in English. This applies to every step — setup guidance,
+progress updates, results, and error explanations.
+
+Never translate: GA4 API identifiers (`eventCount`, `sessionSource`, `runReport`),
+file and directory names (`.ga4/token.json`), shell commands, and JSON field names.
+
+**Script output is never shown to the user as-is.** Scripts always emit English
+`error`/`hint` strings. When a script returns `"ok": false`, you MUST rewrite the
+`hint` into the user's language before showing it. Never paste the English
+through, and never show the raw JSON. Keep identifiers, paths, and commands
+verbatim inside your rewritten text — translate only the prose around them.
+
+Example — script returns:
+  {"ok": false, "hint": "token.json is missing. Log in first with the ga-auth skill."}
+To a Korean-speaking user, say:
+  로그인 정보(.ga4/token.json)가 없어요. ga-auth 스킬로 먼저 로그인할게요.
+Not: "token.json is missing. Log in first with the ga-auth skill."
+
+## Interpreter Rules
+- `ga4_query.py`, `ga4_realtime.py`, `ga4_pivot.py`, `ga4_cohort.py`, `ga4_funnel.py`, `ga4_metadata.py`: **must run with `.ga4/venv/bin/python`** (requires google-analytics-data)
+- All script paths are relative to `.claude/skills/ga-use/scripts/`; run commands from the project root.
+
+## Step 0: Status Check (always first)
+Check `.ga4/` to decide where to enter:
+- Does `config.json` (`property_id`) + `token.json` exist? If not, guide the user to **connect
+  with the ga-auth skill first**.
+- Are the libraries ready? If `deps_ready` from `python3 .claude/skills/ga-auth/scripts/ga4_status.py`
+  is `false`, **this skill runs the accompanying `deps_fix` command itself** ("I'll install the
+  libraries this analysis needs") and re-checks before proceeding — don't ask the marketer to
+  run pip. If `null`, the check itself failed; don't assume the deps are missing, just proceed.
+- Does `taxonomy.md` exist?
+  - **If it does**, read it and map the request to events/parameters.
+    Use the **Query Name column** in the parameter table as-is — `method (standard)`
+    means query `method` with no prefix, `(metric)` means it belongs in `metrics`, and
+    `Not registered — cannot query` means don't query it and tell the user it needs to be
+    registered first. Guessing `customEvent:` from the name alone raises a 400.
+    Older `taxonomy.md` files may still carry the Korean labels with the same meanings
+    (`조회명` = Query Name, `미등록 — 조회 불가` = Not registered) — re-parsing the sheet
+    with ga-taxonomy refreshes them to the English labels.
+  - **The taxonomy sheet describes what is supposed to happen, not what actually happened.**
+    Before building on a mapped event, check how much it actually fired in the requested
+    period (one `eventName` × `eventCount` query is enough). In practice, 14 of 31 taxonomy
+    entries had zero hits in the last 30 days, and some stayed single digits even over
+    90 days — building a funnel without knowing that leads to confidently reporting a
+    meaningless number like "1 of 3 completed → 33% completion rate." When the sample is
+    small, report the **raw count instead of a percentage** and say so.
+  - **If it doesn't exist**, first survey the event landscape before analyzing: query
+    `eventName` × `eventCount`/`activeUsers` with `limit` 50 or higher to see what events
+    this property has, then map the request. If the response has `truncated: true`, raise
+    the limit and query again (missing events can mean missing a core behavior entirely).
+- Does `custom_definitions.json` exist? (created by ga-taxonomy)
+  - **If it does**, read it. Use it to translate the taxonomy's parameters into their
+    actual query names (`customEvent:...`) and units — see the "Custom Definitions"
+    section of `references/analysis-guide.md` for details.
+  - **If it doesn't**, you can find entries starting with `customEvent:`, `customUser:`,
+    or `customItem:` in the `ga4_metadata.py get-metadata` result and use them the same way.
+
+## Analysis Flow
+1. Confirm what analysis is needed (metrics, period, breakdown dimensions, filters).
+2. **If it's a compound question** (matching one of the question types in the recipes —
+   conversion analysis, path/journey, performance summary (overview), diagnosing a change,
+   content performance, or comparing behavioral importance), read
+   `references/analysis-recipes.md` first and plan the query (what/why/how to combine).
+   For analyses where **the target count can be small** (conversions, segments), check the
+   scale first, and set the analysis depth per the sample-size gate in
+   `references/analysis-recipes.md`.
+3. Map the request to actual event/parameter names — using what Step 0 gathered
+   (`taxonomy.md`, or the queried event list if there was none).
+4. If dimensions/metrics are uncertain, query the metadata:
+   ```bash
+   .ga4/venv/bin/python .claude/skills/ga-use/scripts/ga4_metadata.py get-metadata
+   ```
+5. Build the extended JSON spec and query (format in `references/analysis-guide.md`):
+   ```bash
+   echo '<request JSON>' | .ga4/venv/bin/python .claude/skills/ga-use/scripts/ga4_query.py
+   ```
+6. Refine the result into a table or summary and answer. On an empty result or error,
+   work around it per the retry loop in `references/analysis-recipes.md`.
+   **If `truncated` is true**, you only saw the top slice — don't describe it as "the
+   total"; either raise `limit` and query again, or state that it's "based on the top N."
+   If a funnel result has `steps_without_data`, that step **had no row in the response**
+   (GA4 omits steps with zero reach, so it usually means zero — but don't assume, pass
+   it along as-is).
+
+## Working Principles (critical)
+The audience is **non-technical marketers**:
+- Break work into small steps, and explain "what/why" in one line at every step.
+- Handle file placement and command execution yourself whenever possible.
+- Translating natural language into a JSON spec is Claude's job — never ask the
+  marketer for JSON.
+
+## Common Request Patterns
+- **Top-N**: `order_bys` (desc) + `limit`. Example: top 10 events by count. (Pivots are
+  per-axis, so this goes in `pivots[].order_bys` / `pivots[].limit`.)
+- **Do not sum rows to get a total.** Metrics ending in `~Users`, `sessions`, rates, and
+  averages are deduplicated values — summing per-dimension rows inflates them beyond the
+  real total (observed: daily `activeUsers` summed to 1,000 vs. the actual monthly 900
+  — a 13% overcount). If the response carries `non_additive_metrics`/`note`, this applies.
+  If you need a total, **query once more** with the same period but no `dimensions`.
+  Count-type metrics like `eventCount` can be safely summed.
+- **Period comparison**: give `date_ranges` two periods and a `dateRange` column shows the
+  per-range comparison.
+- **Filters**: `dimension_filter` (compound and/or/not, partial match, lists), `metric_filter`
+  (numeric conditions).
+
+## Realtime Snapshot (last 30 minutes)
+Use `ga4_realtime.py` for realtime questions like "who's on the site right now" or "what
+just happened" (a separate endpoint):
+```bash
+echo '<request JSON>' | .ga4/venv/bin/python .claude/skills/ga-use/scripts/ga4_realtime.py
+```
+- `minute_ranges` can narrow the window (omit for the last 30 minutes).
+- Realtime has a **limited set of valid dimensions/metrics** (country, deviceCategory,
+  eventName, minutesAgo, etc. / activeUsers, eventCount, keyEvents, screenPageViews). Most
+  standard report dimensions/metrics aren't available in realtime.
+- Filter/order syntax is the same as `ga4_query.py` (`references/analysis-guide.md`), but
+  **`date_ranges`/`offset` don't exist** — passing them is blocked as an error (use
+  `ga4_query.py` for past periods).
+
+## Crosstab (Pivot Report)
+Use `ga4_pivot.py` for two-or-more-axis crosstab analysis, like "by country × device" or
+"cross-tabulated by channel and device":
+```bash
+echo '<request JSON>' | .ga4/venv/bin/python .claude/skills/ga-use/scripts/ga4_pivot.py
+```
+- Each item in the `pivots` array is one axis (`field_names`, `limit`, `order_bys`,
+  `metric_aggregations`). Axis dimensions must also be listed in the top-level `dimensions`.
+- Requesting `metric_aggregations` (`TOTAL`, `MINIMUM`, `MAXIMUM`, `COUNT`) adds `aggregates`
+  rows (totals, etc.) to the response.
+- The response's `pivot_axes` is **per-axis** truncation info (`returned_values`,
+  `total_row_count`, `truncated`, in the same order as `pivots`). If any axis was truncated,
+  the top-level `truncated` also becomes true, so describe that axis as "based on the top N"
+  rather than "the total." `returned_values` is the count of **values** on the axis, which
+  differs from the top-level `row_count` (the cross-product row count). When an axis has
+  multiple dimensions, `total_row_count` is the count of **combinations** — see
+  `references/analysis-guide.md` for how to describe this.
+- Filter syntax is the same as `ga4_query.py`, but **ordering and row limits are per axis**
+  (`pivots[].order_bys`, `pivots[].limit`). Top-level `order_bys`/`limit` cannot be used —
+  passing them is blocked as an error.
+
+## Cohort (Retention) Report
+Use `ga4_cohort.py` for retention questions like "how many of the users who signed up in
+the first week of June come back, week by week":
+```bash
+echo '<request JSON>' | .ga4/venv/bin/python .claude/skills/ga-use/scripts/ga4_cohort.py
+```
+Shorthand (single-cohort) example:
+```json
+{
+  "granularity": "WEEKLY",
+  "date_range": {"start_date": "2026-06-01", "end_date": "2026-06-28"},
+  "offsets": {"start": 0, "end": 4},
+  "dimension": "firstSessionDate",
+  "accumulate": false
+}
+```
+- `granularity` (DAILY/WEEKLY/MONTHLY), `date_range` (the cohort acquisition period), and
+  `offsets` (the elapsed window to observe, `{start,end}`) are required. `dimension`
+  (default `firstSessionDate`) and `accumulate` (whether to accumulate, default false) are
+  optional.
+- To compare multiple cohorts at once, use full control and specify `cohort_spec`
+  (`cohorts`, `cohorts_range`, `cohort_report_settings`) directly.
+- The `cohort`/`cohortNthDay/Week/Month` dimensions and the default metric
+  (`cohortActiveUsers`) are auto-injected. **Top-level `date_ranges` is forbidden** —
+  cohorts use `date_range`/`cohort_spec`.
+- Filter/order syntax is the same as `ga4_query.py` (`references/analysis-guide.md`).
+- **Dates must be absolute (`2026-06-01`) only.** The relative dates other reports accept
+  (`28daysAgo`, `today`) are rejected by GA4 for cohorts.
+
+## Funnel (Conversion/Drop-off) Report
+
+Use `ga4_funnel.py` for ordered-step analysis like "step-by-step conversion/drop-off from
+page_view → add_to_cart → purchase":
+```bash
+echo '<request JSON>' | .ga4/venv/bin/python .claude/skills/ga-use/scripts/ga4_funnel.py
+```
+Shorthand example:
+```json
+{
+  "steps": [
+    {"name": "Page view", "event_name": "page_view"},
+    {"name": "Add to cart", "event_name": "add_to_cart"},
+    {"name": "Purchase", "event_name": "purchase"}
+  ],
+  "date_ranges": [{"start_date": "28daysAgo", "end_date": "today"}],
+  "funnel_breakdown": {"dimension": "deviceCategory", "limit": 5}
+}
+```
+- `steps` (at least 2) each define exactly one of `event_name` / `field` (+`value`|`in_list`)
+  / `filter_expression` (full control).
+- `funnel_breakdown` (optional) splits step drop-off by a specific dimension (device,
+  channel, etc.). `funnel_visualization_type` (default `STANDARD_FUNNEL`; use
+  `TRENDED_FUNNEL` for a time-series trend) determines which sub-report the response
+  fills in — see `references/analysis-guide.md` for details.
+
+## File Locations
+- `config.json` (`property_id`) and `token.json` are created and owned by the **ga-auth skill**.
+- `taxonomy.md` is created by the **ga-taxonomy skill**.
+- The `GA4_DIR` environment variable can change the `.ga4` location (default: `<cwd>/.ga4`).

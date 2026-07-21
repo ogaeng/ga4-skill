@@ -1,0 +1,4 @@
+Category,Event Label,GA4 Event Name,Description,Parameter Name,Parameter Type,Parameter Description,Example Value
+User Action,Button Click,button_click,Fired when a button is clicked,button_name,string,Name of the clicked button,submit_button
+Ecommerce,Purchase,purchase,Fired when a purchase completes,value,int,Purchase amount,29000
+Ecommerce,Purchase,purchase,Fired when a purchase completes,currency,string,Currency code,USD
