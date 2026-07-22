@@ -735,11 +735,30 @@ BACKUP_KEEP = 5
 BACKUP_STAMP_GLOB = "[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]*"
 
 
+def countable_len(value):
+    """How many real entries a taxonomy section holds, or None if unreadable.
+
+    `len(value or [])` counted anything with a length: a corrupt
+    `{"events": "not a list"}` reported 5 — the string's character count —
+    and `[null, 5]` reported 2. That matters because both callers feed a
+    decision the SKILL.md tells the user to make on these numbers: choosing
+    which backup generation to restore, and judging whether a re-parse that
+    took 31 events down to 1 was a mistake. A plausible-looking count is
+    worse than no count there.
+
+    None means "couldn't tell", matching ga_journey's taxonomy_event_count,
+    so the two never disagree about the same file.
+    """
+    if not isinstance(value, list):
+        return None
+    return sum(1 for v in value if isinstance(v, dict))
+
+
 def _counts_of(data):
     return {
-        "event_count": len(data.get("events") or []),
-        "common_parameter_count": len(data.get("common_parameters") or []),
-        "user_property_count": len(data.get("user_properties") or []),
+        "event_count": countable_len(data.get("events")),
+        "common_parameter_count": countable_len(data.get("common_parameters")),
+        "user_property_count": countable_len(data.get("user_properties")),
         "source": data.get("source"),
     }
 

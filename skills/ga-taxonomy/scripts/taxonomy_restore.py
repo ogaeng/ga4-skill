@@ -19,7 +19,12 @@ import sys
 from pathlib import Path
 
 from ga4_common import ga4_dir, taxonomy_json_path, taxonomy_md_path
-from parse_taxonomy import BACKUP_DIR_NAME, BACKUP_STAMP_GLOB, backup_existing
+from parse_taxonomy import (
+    BACKUP_DIR_NAME,
+    BACKUP_STAMP_GLOB,
+    backup_existing,
+    countable_len,
+)
 
 LATEST = "latest"
 
@@ -39,8 +44,10 @@ def _summarize(generation):
     except (OSError, ValueError):
         return info
     if isinstance(data, dict):
-        info["event_count"] = len(data.get("events") or [])
-        info["user_property_count"] = len(data.get("user_properties") or [])
+        # Shared with parse_taxonomy's replaced-counts so the two never
+        # disagree about the same file. None means "couldn't tell".
+        info["event_count"] = countable_len(data.get("events"))
+        info["user_property_count"] = countable_len(data.get("user_properties"))
         info["source"] = data.get("source")
     return info
 
