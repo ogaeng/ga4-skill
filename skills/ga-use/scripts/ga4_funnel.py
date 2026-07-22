@@ -20,10 +20,39 @@ filter_expression (full control). Shaping the two sub-reports
 runFunnelReport is v1alpha, so it uses AlphaAnalyticsDataClient (get_alpha_data_client).
 """
 from ga4_common import get_alpha_data_client
-from ga4_reporting import check_spec_keys, run_cli, shape_funnel_response
+from ga4_reporting import (
+    as_bool,
+    build_date_ranges,
+    filter_value,
+    check_spec_keys,
+    reject_stray_leaf_keys,
+    run_cli,
+    shape_funnel_response,
+)
 
 DEFAULT_RANGE = {"start_date": "7daysAgo", "end_date": "today"}
 VIZ_TYPES = ("STANDARD_FUNNEL", "TRENDED_FUNNEL")
+
+# Keys the funnel_breakdown object actually reads.
+FUNNEL_BREAKDOWN_KEYS = {"dimension", "limit"}
+
+# Keys a leaf inside a step's filter_expression reads. NOT applied in
+# _field_leaf/_event_leaf themselves: _step passes the whole step dict
+# (which also carries "name" and the timing options) to the same two
+# functions, and STEP_KEYS already covers that path. Only the nested
+# full-control path lacked a check.
+FUNNEL_FIELD_LEAF_KEYS = {"field", "value", "in_list", "match_type", "case_sensitive"}
+FUNNEL_EVENT_LEAF_KEYS = {"event_name"}
+
+# Keys _step actually reads, for the per-step unknown-key check. The three
+# mode keys plus name and the two adjacency/timing options; the leaf details
+# (value/match_type/case_sensitive/in_list) belong to _field_leaf, which is
+# why they are listed here too — a step in field mode carries them inline.
+STEP_KEYS = {
+    "name", "event_name", "field", "filter_expression",
+    "value", "match_type", "case_sensitive", "in_list",
+    "within_duration_seconds", "is_directly_followed_by",
+}
 
 # The top-level keys build_funnel_request actually reads. Other keys
 # (dimension_filter, segments, funnel_next_action, metric_filter, etc.) used
@@ -61,7 +90,7 @@ def _field_leaf(node):
     )
 
     field = node["field"]
-    case_sensitive = bool(node.get("case_sensitive", False))
+    case_sensitive = as_bool(node.get("case_sensitive"), "case_sensitive")
     if "in_list" in node:
         values = node["in_list"]
         if not isinstance(values, (list, tuple)):
@@ -69,7 +98,8 @@ def _field_leaf(node):
         ff = FunnelFieldFilter(
             field_name=field,
             in_list_filter=InListFilter(
-                values=[str(v) for v in values], case_sensitive=case_sensitive
+                values=[str(filter_value(v, "in_list entry")) for v in values],
+                case_sensitive=case_sensitive,
             ),
         )
         return FunnelFilterExpression(funnel_field_filter=ff)
@@ -86,7 +116,9 @@ def _field_leaf(node):
     ff = FunnelFieldFilter(
         field_name=field,
         string_filter=StringFilter(
-            match_type=match_type, value=str(node["value"]), case_sensitive=case_sensitive
+            match_type=match_type,
+            value=str(filter_value(node["value"], "step filter value")),
+            case_sensitive=case_sensitive,
         ),
     )
     return FunnelFilterExpression(funnel_field_filter=ff)
@@ -107,6 +139,26 @@ def build_funnel_filter_expression(node):
         FunnelFilterExpressionList,
     )
 
+    # Mirrors ga4_reporting.py's build_filter_expression, including its
+    # non-dict guard: with the stray-key check first, a bool/str node would
+    # otherwise raise a raw TypeError ("argument of type 'bool' is not
+    # iterable") with no usable hint. _step only type-checks the top-level
+    # filter_expression, not nodes nested inside it, so this is the only
+    # place that catches a malformed child.
+    if not isinstance(node, dict):
+        raise ValueError(
+            f"Funnel filter condition must be an object: {node!r}. "
+            'Example: {"event_name": "purchase"} '
+            'or {"field": "deviceCategory", "value": "mobile"}'
+        )
+    # Same silent-drop bug as build_filter_expression: and/or/not are checked
+    # before event_name/field below, so a stray leaf key sitting next to a
+    # combinator used to vanish with no error. Confirmed live: {"and":
+    # [{"event_name": "purchase"}], "field": "deviceCategory", "value":
+    # "mobile"} as a step's filter_expression reported 163 users — close to
+    # the *unfiltered* purchase count (169) and far from the mobile-only 84,
+    # i.e. the device condition never applied.
+    reject_stray_leaf_keys(node, ("event_name", "field"), "Funnel filter condition")
     if "and" in node:
         return FunnelFilterExpression(and_group=FunnelFilterExpressionList(
             expressions=[build_funnel_filter_expression(n) for n in node["and"]]))
@@ -115,9 +167,16 @@ def build_funnel_filter_expression(node):
             expressions=[build_funnel_filter_expression(n) for n in node["or"]]))
     if "not" in node:
         return FunnelFilterExpression(not_expression=build_funnel_filter_expression(node["not"]))
+    # camelCase here silently changes WHICH USERS MATCH: "matchType" leaves
+    # match_type at its EXACT default, so a CONTAINS step condition quietly
+    # becomes exact-match. Same bug as ga4_reporting._dimension_leaf, in
+    # funnel's parallel leaf builder — found by mechanically enumerating every
+    # dict-reading site rather than re-reading the list I had built by hand.
     if "event_name" in node:
+        check_spec_keys(node, FUNNEL_EVENT_LEAF_KEYS, script="funnel event condition")
         return _event_leaf(node)
     if "field" in node:
+        check_spec_keys(node, FUNNEL_FIELD_LEAF_KEYS, script="funnel field condition")
         return _field_leaf(node)
     raise ValueError(f"Unknown filter shape: {node!r}")
 
@@ -139,6 +198,38 @@ def _step(s):
             f"Found: {modes}"
         )
     mode = modes[0]
+    # A step-level and/or/not is meaningless in EVERY mode, so this check is
+    # unconditional. _event_leaf/_field_leaf only read
+    # event_name/field/value/match_type/case_sensitive/in_list, and the
+    # filter_expression branch below only reads s["filter_expression"] — so a
+    # combinator sitting at the step's own level is never read in any of the
+    # three, and silently vanishes. Confirmed live in field mode: such a step
+    # reported 165 users, close to the *unfiltered* purchase count (169) and
+    # far from the mobile-only 84 — a step named "mobile purchase" that
+    # actually measured all purchases. This originally excluded
+    # filter_expression mode, which left that exact hole open one key over
+    # (caught in review): {"filter_expression": {...}, "and": [...]} dropped
+    # the "and" just as silently. Conditions belong INSIDE filter_expression.
+    reject_stray_leaf_keys(
+        s,
+        ("event_name", "field", "filter_expression"),
+        f"step {name!r}",
+        fix_hint=(
+            "and/or/not only work inside filter_expression (full control). Use "
+            f'{{"name": {name!r}, "filter_expression": {{"and": [...]}}}} '
+            "instead to combine conditions."
+        ),
+        # Inverted vs. the filter builders: here the mode key wins and the
+        # step's own and/or/not is what silently vanishes.
+        combinator_is_dropped=True,
+    )
+    # Deliberately AFTER the combinator check, and STEP_KEYS deliberately
+    # excludes and/or/not. Both reject the same input, but the check above
+    # explains the specific mistake and shows the filter_expression shape that
+    # fixes it, while this one would only say "'and' is not supported" — the
+    # generic message is the right fallback for every OTHER stray key
+    # (camelCase, typos), not for the one mistake we have a real answer for.
+    check_spec_keys(s, STEP_KEYS, script="steps item")
     if mode == "event_name":
         expr = _event_leaf(s)
     elif mode == "field":
@@ -151,7 +242,8 @@ def _step(s):
 
     kw = {"name": name, "filter_expression": expr}
     if "is_directly_followed_by" in s:
-        kw["is_directly_followed_by"] = bool(s["is_directly_followed_by"])
+        kw["is_directly_followed_by"] = as_bool(
+            s["is_directly_followed_by"], "is_directly_followed_by")
     if "within_duration_seconds" in s:
         secs = s["within_duration_seconds"]
         if not isinstance(secs, int) or isinstance(secs, bool):
@@ -185,7 +277,7 @@ def build_funnel_request(property_id, spec):
         raise ValueError("A funnel requires at least 2 steps.")
 
     funnel = Funnel(
-        is_open_funnel=bool(spec.get("is_open_funnel", False)),
+        is_open_funnel=as_bool(spec.get("is_open_funnel"), "is_open_funnel"),
         steps=[_step(s) for s in steps],
     )
 
@@ -199,9 +291,7 @@ def build_funnel_request(property_id, spec):
     ranges = spec.get("date_ranges") or [DEFAULT_RANGE]
     kwargs = {
         "property": f"properties/{property_id}",
-        "date_ranges": [
-            DateRange(start_date=r["start_date"], end_date=r["end_date"]) for r in ranges
-        ],
+        "date_ranges": build_date_ranges(ranges, alpha=True),
         "funnel": funnel,
         "funnel_visualization_type": RunFunnelReportRequest.FunnelVisualizationType[viz],
     }
@@ -210,6 +300,10 @@ def build_funnel_request(property_id, spec):
     if bd is not None:
         if not isinstance(bd, dict):
             raise ValueError(f"funnel_breakdown must be an object: {bd!r}")
+        # Caught in review: a typo'd "limit" was dropped and GA4 silently
+        # applied its own default of 5 — the user asked for a 3-row breakdown
+        # and got 5 with no indication.
+        check_spec_keys(bd, FUNNEL_BREAKDOWN_KEYS, script="funnel_breakdown")
         dim = bd.get("dimension")
         if not dim:
             raise ValueError("funnel_breakdown requires dimension.")

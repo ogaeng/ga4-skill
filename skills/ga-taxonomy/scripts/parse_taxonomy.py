@@ -10,6 +10,7 @@ accepted via --map.
 import argparse
 import csv
 import json
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -84,6 +85,33 @@ def _cell(row, idx) -> str:
     return "" if v is None else str(v).strip()
 
 
+# A header that failed alias matching but looks like a parameter column.
+# Used only to decide whether to fail the parse — see the failure condition in
+# main(). Without this guard, a harmless unmapped column (비고/Note) would fail
+# a perfectly valid taxonomy that simply has no parameters.
+PARAM_COLUMN_KEYWORDS = ("매개변수", "파라미터", "속성", "param", "attribute")
+
+
+def looks_like_param_column(header) -> bool:
+    """True if an unmapped header looks like it was meant to be a parameter column."""
+    text = str(header).strip().lower()
+    if not any(kw in text for kw in PARAM_COLUMN_KEYWORDS):
+        return False
+    # '속성' is a real parameter-column keyword ("매개변수(이벤트 속성)", "이벤트
+    # 속성"), but it's also this codebase's own word for a *user property*
+    # (USER_PROP_FIELD_ALIASES["up_name"] includes 속성명/사용자속성). Without this
+    # exclusion, a legitimate user-property column gets misread as a missed
+    # parameter column, and a sheet that mixes events (with no parameters) and
+    # user properties fails to parse even though it's valid. Compare via
+    # normalize() (not a second hand-rolled rule) so this stays consistent with
+    # how every other header comparison in this codebase works.
+    norm = normalize(header)
+    for names in USER_PROP_FIELD_ALIASES.values():
+        if norm in names:
+            return False
+    return True
+
+
 def _apply_overrides(header, aliases, overrides, context_rules=None):
     """Overlays an explicit --map on top of the automatic mapping (explicit wins).
 
@@ -130,6 +158,37 @@ def _apply_overrides(header, aliases, overrides, context_rules=None):
     return mapping, unmapped
 
 
+# `items.` / `items[].` / `items[0].` — all three notations appear in real
+# taxonomy sheets. A prefix is an unambiguous signal that the parameter lives
+# in the ecommerce items array, which is exactly the distinction
+# param_naming's comment block warns about: a bare `item_name` sent as a direct
+# event parameter is NOT the same value as itemName from the items array.
+_ITEM_PREFIX_RE = re.compile(r"^items(?:\[\d*\])?\.(.+)$", re.IGNORECASE)
+
+_SCOPE_WORDS = {
+    "item": "item", "항목": "item", "상품": "item", "아이템": "item",
+    "event": "event", "이벤트": "event",
+    "user": "user", "사용자": "user", "유저": "user",
+}
+# Shown to the author when a scope value isn't recognized, so the fix is
+# copy-pasteable rather than a guess.
+SCOPE_VOCABULARY = sorted(_SCOPE_WORDS)
+
+
+def split_item_prefix(name):
+    """'items.item_name' -> ('item_name', 'item'). No prefix -> (name, None)."""
+    text = str(name).strip()
+    m = _ITEM_PREFIX_RE.match(text)
+    if m:
+        return m.group(1).strip(), "item"
+    return text, None
+
+
+def normalize_scope(text):
+    """A scope-column value -> 'item'/'event'/'user'. Unknown or blank -> None."""
+    return _SCOPE_WORDS.get(str(text).strip().lower())
+
+
 def build_events(data_rows, mapping):
     events = []
     index = {}
@@ -149,10 +208,11 @@ def build_events(data_rows, mapping):
         ga4 = _cell(row, mapping.get("ga4_name"))
         edesc = _cell(row, mapping.get("event_description"))
         pname = _cell(row, mapping.get("param_name"))
+        pscope = _cell(row, mapping.get("param_scope"))
         ptype = _cell(row, mapping.get("param_type"))
         pdesc = _cell(row, mapping.get("param_description"))
         pex = _cell(row, mapping.get("param_example"))
-        if not any([category, label, ga4, edesc, pname, ptype, pdesc, pex]):
+        if not any([category, label, ga4, edesc, pname, ptype, pdesc, pex, pscope]):
             continue
         if label or ga4:
             ga4_final = ga4 or label
@@ -172,8 +232,36 @@ def build_events(data_rows, mapping):
         else:
             target = events[-1] if events else None
         if pname:
-            param = {"name": pname, "type": ptype, "description": pdesc,
-                     "example": pex, "scope": "event"}
+            base_name, prefix_scope = split_item_prefix(pname)
+            column_scope = normalize_scope(pscope)
+            # The prefix wins: a scope column applies to the whole row, while
+            # the prefix names this one parameter, so it is the more specific
+            # statement. The overridden column value is kept as scope_conflict
+            # on the parameter object written to taxonomy.json, for a person
+            # inspecting that file directly -- no code currently reads this
+            # key back out (taxonomy_diff.py only takes (name, scope) via
+            # _defined_parameters, and param_naming.py never sees it).
+            if prefix_scope:
+                scope, scope_source = prefix_scope, "prefix"
+            elif column_scope:
+                scope, scope_source = column_scope, "column"
+            elif pscope:
+                # The author DID fill in the scope column, with a word this
+                # parser doesn't know. Previously indistinguishable from a
+                # blank cell, which made the downstream advice actively wrong:
+                # taxonomy_diff tells them "the taxonomy does not state this
+                # parameter's scope ... add a scope column", when they already
+                # have one and already filled it in. Keep it distinguishable
+                # and keep the raw text so the warning can quote it back.
+                scope, scope_source = None, "unrecognized"
+            else:
+                scope, scope_source = None, "unresolved"
+            param = {"name": base_name, "type": ptype, "description": pdesc,
+                     "example": pex, "scope": scope, "scope_source": scope_source}
+            if scope_source == "unrecognized":
+                param["scope_raw"] = pscope
+            if prefix_scope and column_scope and column_scope != prefix_scope:
+                param["scope_conflict"] = column_scope
             if target is None:
                 # No event to attach to yet -> a common parameter that doesn't
                 # belong to any specific event. The sheet doesn't say which event
@@ -186,6 +274,95 @@ def build_events(data_rows, mapping):
             else:
                 target["parameters"].append(param)
     return events, common_parameters
+
+
+def find_case_only_duplicate_events(events):
+    """Find ga4_names that differ only by letter case.
+
+    Events are keyed by the exact (category, ga4_name) string, so `Purchase`
+    and `purchase` become two separate events and their parameters get split
+    between them — the sheet author almost always meant one event. Confirmed
+    downstream: taxonomy_diff then reports the unused casing as "defined but
+    not collected recently", sending the marketer to investigate tracking
+    that is in fact working. The near-miss detector cannot catch this, since
+    it only pairs defined-but-unseen names against collected-but-undefined
+    ones, and here the correct casing IS defined.
+
+    Deliberately a warning, not an error, and deliberately NOT auto-merged:
+    GA4 event names are technically case-sensitive, so two casings could in
+    principle both be real. Naming them lets the author decide.
+    """
+    by_lower = {}
+    for ev in events:
+        name = ev.get("ga4_name") or ""
+        if name:
+            by_lower.setdefault(name.lower(), []).append(name)
+    out = []
+    for variants in by_lower.values():
+        distinct = sorted(set(variants))
+        if len(distinct) > 1:
+            out.append(distinct)
+    return sorted(out)
+
+
+# How far down to look for the real header row. Real sheets put a title,
+# a note, or a blank spacer above it; going much deeper than this starts
+# risking a data row that happens to look header-ish.
+HEADER_SEARCH_ROWS = 10
+
+
+def find_header_row(rows, overrides=None):
+    """Index of the row that actually looks like the header.
+
+    Row 0 was assumed to be the header, so a sheet with a title line
+    ("2026 E-commerce Event Taxonomy") or a blank spacer above it parsed as
+    ZERO events. The failure was at least loud (needs_mapping), but the hint
+    told the author to map their columns with --map, which cannot fix a
+    header that simply isn't on row 0 — following it changes nothing.
+
+    Scores each candidate row by how many known aliases it contains and takes
+    the best, with row 0 winning ties so a well-formed sheet is untouched.
+    """
+    if not rows:
+        return 0
+    known = set()
+    for aliases in EVENT_FIELD_ALIASES.values():
+        known.update(aliases)
+    for aliases in USER_PROP_FIELD_ALIASES.values():
+        known.update(aliases)
+    # Caught in review: without the --map keys, a sheet with BOTH a title row
+    # AND custom column names — precisely the sheet that needs --map — scores
+    # zero everywhere, falls back to row 0, and matches the overrides against
+    # the title row. The user follows the needs_mapping hint and it still
+    # fails, with no remaining way out.
+    if overrides:
+        known.update(overrides)
+
+    best_idx, best_score = 0, -1
+    for idx, row in enumerate(rows[:HEADER_SEARCH_ROWS]):
+        score = sum(1 for cell in row if normalize(cell) in known)
+        if score > best_score:
+            best_idx, best_score = idx, score
+    return best_idx if best_score > 0 else 0
+
+
+def find_unrecognized_scopes(events, common_parameters=None):
+    """Collect scope-column values the parser didn't understand.
+
+    Returns [(parameter_name, raw_text), ...], deduplicated and sorted. These
+    were silently dropped to "no scope stated" before, which is the worst
+    possible outcome: the author expressed an intent, it vanished, and the
+    downstream hint then told them to do the thing they had already done.
+    """
+    seen = set()
+    for group in (events or []):
+        for p in group.get("parameters", []):
+            if p.get("scope_source") == "unrecognized":
+                seen.add((p.get("name", ""), p.get("scope_raw", "")))
+    for p in (common_parameters or []):
+        if p.get("scope_source") == "unrecognized":
+            seen.add((p.get("name", ""), p.get("scope_raw", "")))
+    return sorted(seen)
 
 
 def build_user_properties(data_rows, mapping):
@@ -244,7 +421,10 @@ def collect_param_types(sheets, skip=()):
     for sheet, rows in sheets.items():
         if sheet in skip or not rows:
             continue
-        header = [normalize(h) for h in rows[0]]
+        # No overrides here: --map targets the event sheet's columns, and this
+        # reference-tab scan matches on the built-in name/type aliases only.
+        header_idx = find_header_row(rows)
+        header = [normalize(h) for h in rows[header_idx]]
         pairs = [
             (i, i + 1)
             for i in range(len(header) - 1)
@@ -252,7 +432,7 @@ def collect_param_types(sheets, skip=()):
         ]
         if not pairs:
             continue
-        for row in rows[1:]:
+        for row in rows[header_idx + 1:]:
             for name_i, type_i in pairs:
                 if name_i >= len(row):
                     continue
@@ -319,13 +499,17 @@ def build_from_sheets(sheets: dict, overrides=None, sheet_name=None) -> dict:
         raise err
     events, common_parameters, user_properties, unresolved = [], [], [], []
     event_sheets = []
+    event_unmapped, event_mapping = [], []
     found_event_sheet = False
     for name, rows in sheets.items():
         if not rows:
             continue
-        header = rows[0]
-        emap, _ = _apply_overrides(header, EVENT_FIELD_ALIASES, overrides,
-                                   apply_event_context_rules)
+        # Not necessarily row 0 — see find_header_row.
+        header_idx = find_header_row(rows, overrides)
+        header = rows[header_idx]
+        data_rows = rows[header_idx + 1:]
+        emap, e_unmapped = _apply_overrides(header, EVENT_FIELD_ALIASES, overrides,
+                                            apply_event_context_rules)
         umap, _ = _apply_overrides(header, USER_PROP_FIELD_ALIASES, overrides,
                                    apply_user_prop_context_rules)
         is_event = "event_label" in emap or "ga4_name" in emap
@@ -335,11 +519,13 @@ def build_from_sheets(sheets: dict, overrides=None, sheet_name=None) -> dict:
         if is_event:
             found_event_sheet = True
             event_sheets.append(name)
-            evs, commons = build_events(rows[1:], emap)
+            event_unmapped.extend(e_unmapped)
+            event_mapping.extend(k for k in emap if k not in event_mapping)
+            evs, commons = build_events(data_rows, emap)
             events.extend(evs)
             common_parameters.extend(commons)
         if is_up:
-            user_properties.extend(build_user_properties(rows[1:], umap))
+            user_properties.extend(build_user_properties(data_rows, umap))
         if not is_event and not is_up:
             unresolved.append({
                 "sheet": name,
@@ -359,7 +545,11 @@ def build_from_sheets(sheets: dict, overrides=None, sheet_name=None) -> dict:
         "found_event_sheet": found_event_sheet,
         "unresolved": unresolved,
         "event_sheets": event_sheets,
+        "event_unmapped": event_unmapped,
+        "event_mapping": event_mapping,
         "param_types_from_reference": typed_count,
+        "case_only_duplicate_events": find_case_only_duplicate_events(events),
+        "unrecognized_scopes": find_unrecognized_scopes(events, common_parameters),
     }
 
 
@@ -436,13 +626,22 @@ def query_name(name, scope, registry):
     if info.get("standard_dimension"):
         # A standard dimension is used as-is, without the customEvent: prefix —
         # adding it causes a 400.
-        return f"{info['standard_dimension']} (standard)"
+        suffix = ", item scope" if scope == "item" else ""
+        return f"{info['standard_dimension']} (standard{suffix})"
+    if info.get("standard_metric"):
+        # No equivalent dimension exists — only an aggregate over the items
+        # array. Naming it plainly keeps ga-use from querying a raw per-item
+        # value that cannot be returned.
+        return f"{info['standard_metric']} (aggregate metric, item scope)"
     if registry is None:
-        return f"customEvent:{name} ({QUERY_NAME_UNKNOWN})"
+        prefix = {"item": "customItem", "user": "customUser"}.get(scope, "customEvent")
+        return f"{prefix}:{name} ({QUERY_NAME_UNKNOWN})"
     return "Not registered — cannot query"
 
 
 def to_markdown(events, user_properties, common_parameters=None, registry=None):
+    import param_naming
+
     lines = ["# Event Taxonomy", ""]
     if registry is None:
         lines.append("> `Needs confirmation` in the Query Name column means this could not "
@@ -477,9 +676,13 @@ def to_markdown(events, user_properties, common_parameters=None, registry=None):
                 lines.append("| Parameter | Query Name | Type | Description | Example Value |")
                 lines.append("|---|---|---|---|---|")
                 for p in ev["parameters"]:
+                    try:
+                        scope, _ambiguous = param_naming.resolve_scope(p["name"], p.get("scope"), registry)
+                    except ValueError:
+                        scope = p.get("scope")  # query_name catches it and returns Needs confirmation
                     lines.append(
                         f"| {_md_cell(p['name'])} "
-                        f"| {_md_cell(query_name(p['name'], 'event', registry))} "
+                        f"| {_md_cell(query_name(p['name'], scope, registry))} "
                         f"| {_md_cell(p['type'])} "
                         f"| {_md_cell(p['description'])} | {_md_cell(p['example'])} |"
                     )
@@ -490,9 +693,13 @@ def to_markdown(events, user_properties, common_parameters=None, registry=None):
         lines.append("| Parameter | Query Name | Type | Description | Example Value |")
         lines.append("|---|---|---|---|---|")
         for p in common_parameters:
+            try:
+                scope, _ambiguous = param_naming.resolve_scope(p["name"], p.get("scope"), registry)
+            except ValueError:
+                scope = p.get("scope")  # query_name catches it and returns Needs confirmation
             lines.append(
                 f"| {_md_cell(p['name'])} "
-                f"| {_md_cell(query_name(p['name'], 'event', registry))} "
+                f"| {_md_cell(query_name(p['name'], scope, registry))} "
                 f"| {_md_cell(p['type'])} "
                 f"| {_md_cell(p['description'])} | {_md_cell(p['example'])} |"
             )
@@ -709,7 +916,24 @@ def main(argv=None):
             "hint": 'Map each column to a canonical field and re-run with --map. '
                     'Example: --map "Event Name=event_label,GA4 Event Name=ga4_name". '
                     'Canonical fields: category,event_label,ga4_name,event_description,'
-                    'param_name,param_type,param_description,param_example',
+                    'param_name,param_type,param_description,param_example,param_scope',
+        }, ensure_ascii=False))
+        sys.exit(1)
+
+    param_total = sum(len(e["parameters"]) for e in result["events"]) \
+        + len(result.get("common_parameters", []))
+    suspicious = [h for h in result.get("event_unmapped", []) if looks_like_param_column(h)]
+    if "param_name" not in result.get("event_mapping", []) and suspicious and param_total == 0:
+        print(json.dumps({
+            "ok": False,
+            "needs_mapping": True,
+            "error": "Parameter columns were not recognized; 0 parameters were parsed.",
+            "unmapped_headers": result["event_unmapped"],
+            "mapped_fields": sorted(result["event_mapping"]),
+            "hint": 'The event columns were recognized but the parameter columns were not, '
+                    'so every parameter was dropped. Re-run with --map to assign them. '
+                    'Example: --map "매개변수(이벤트 속성)=param_name,매개변수(이벤트 속성) 값=param_description". '
+                    'Canonical fields: param_name,param_type,param_description,param_example,param_scope',
         }, ensure_ascii=False))
         sys.exit(1)
 
@@ -729,6 +953,54 @@ def main(argv=None):
     # becoming 1 (parsing the wrong file/sheet) and tell the user.
     if replaced is not None:
         payload["replaced"] = replaced
+    # Things the author should look at before moving on. Parsing succeeded, so
+    # these are questions for them, not failures — but each one silently
+    # corrupts a later step if ignored, so they must not be buried.
+    warnings = []
+    dupes = result.get("case_only_duplicate_events") or []
+    if dupes:
+        payload["case_only_duplicate_events"] = dupes
+        warnings.append(
+            "These event names differ only by letter case, so they were kept as separate "
+            f"events and their parameters were split between them: "
+            f"{'; '.join(' vs '.join(v) for v in dupes)}. "
+            "That is usually a typo in the sheet rather than two real events — GA4 sends one "
+            "exact name. Confirm which casing is actually being collected, make the sheet use "
+            "only that one, and re-parse. Left as is, the unused casing will show up as "
+            '"defined but not collected" when you compare against live data.'
+        )
+    unrec = result.get("unrecognized_scopes") or []
+    if unrec:
+        payload["unrecognized_scopes"] = [
+            {"parameter": name, "value": raw} for name, raw in unrec
+        ]
+        warnings.append(
+            "The scope column was filled in with a value this parser doesn't recognize, so "
+            "those parameters ended up with no scope: "
+            f"{'; '.join(f'{name} = {raw!r}' for name, raw in unrec)}. "
+            f"Recognized values are: {', '.join(SCOPE_VOCABULARY)}. "
+            "Fix the sheet to use one of those (or prefix the parameter name with `items.` for "
+            "item scope) and re-parse — otherwise the comparison step will report these as "
+            '"scope not stated" and suggest adding a scope column you already have.'
+        )
+    # A parse that produced nothing "succeeded" only in the narrowest sense.
+    # The realistic cause is pointing at a taxonomy TEMPLATE — headers filled
+    # in, no rows yet — which is a very natural thing to hand over when asked
+    # for "our taxonomy sheet". Left unflagged, taxonomy.md is written with no
+    # events in it, the journey check reports a taxonomy as present, and the
+    # user is routed on to analysis with nothing to map their questions
+    # against. This mirrors the existing `replaced` guard, which already
+    # treats a sharp drop in event_count as worth stopping for.
+    if not result["events"] and not result["user_properties"]:
+        warnings.append(
+            "No events or user properties were found — the sheet's columns were recognized, "
+            "but every data row underneath was empty. This usually means the file is still "
+            "an unfilled template, or the wrong tab was read. taxonomy.md has been written "
+            "with no events in it, so analysis would have nothing to map questions against. "
+            "Check the file and re-parse before moving on."
+        )
+    if warnings:
+        payload["warnings"] = warnings
     print(json.dumps(payload, ensure_ascii=False))
 
 

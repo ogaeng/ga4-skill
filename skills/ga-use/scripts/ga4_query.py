@@ -14,6 +14,8 @@ Filtering, ordering, and response shaping live in the shared ga4_reporting modul
 """
 from ga4_common import get_data_client
 from ga4_reporting import (
+    build_date_ranges,
+    require_string_list,
     build_filter_expression,
     build_order_bys,
     check_spec_keys,
@@ -38,6 +40,13 @@ def _metric(m):
     if isinstance(m, str):
         return Metric(name=m)
     if isinstance(m, dict):
+        # Caught in review: without this, a typo'd or camelCase "expression"
+        # was silently dropped and the request quietly became a plain metric.
+        # With a real metric name that returns a perfectly plausible number —
+        # the raw metric instead of the derived one — which is the same
+        # silently-wrong-answer failure the nested-key sweep exists to stop,
+        # sitting in the most-used script.
+        check_spec_keys(m, METRIC_ITEM_KEYS, script="metrics item")
         name = m.get("name")
         if not name:
             raise ValueError(f"metrics object requires name: {m!r}")
@@ -46,6 +55,9 @@ def _metric(m):
         return Metric(name=name)
     raise ValueError(f"metrics item must be a string or object: {m!r}")
 
+
+# Keys the object form of a metrics entry actually reads.
+METRIC_ITEM_KEYS = {"name", "expression"}
 
 KNOWN_SPEC_KEYS = {
     "dimensions", "metrics", "date_ranges", "dimension_filter", "metric_filter",
@@ -68,7 +80,7 @@ def build_request(property_id, spec):
 
     check_spec_keys(spec, KNOWN_SPEC_KEYS, UNSUPPORTED_KEY_REASONS, "ga4_query.py")
     ranges = spec.get("date_ranges") or [DEFAULT_RANGE]
-    dimensions = list(spec.get("dimensions", []))
+    dimensions = require_string_list(spec.get("dimensions"), "dimensions")
     # When date_ranges has 2 or more entries, GA4 automatically attaches a
     # "dateRange" dimension (date_range_0, date_range_1, ...) to the response.
     # Adding it to the request dimensions (whether automatically or by hand)
@@ -85,10 +97,8 @@ def build_request(property_id, spec):
     kwargs = {
         "property": f"properties/{property_id}",
         "dimensions": [Dimension(name=d) for d in dimensions],
-        "metrics": [_metric(m) for m in spec.get("metrics", [])],
-        "date_ranges": [
-            DateRange(start_date=r["start_date"], end_date=r["end_date"]) for r in ranges
-        ],
+        "metrics": [_metric(m) for m in require_string_list(spec.get("metrics"), "metrics", allow_objects=True)],
+        "date_ranges": build_date_ranges(ranges),
         "limit": spec.get("limit", 100),
         "offset": spec.get("offset", 0),
     }

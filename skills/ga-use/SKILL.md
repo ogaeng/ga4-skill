@@ -141,7 +141,9 @@ echo '<request JSON>' | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_piv
 - Each item in the `pivots` array is one axis (`field_names`, `limit`, `order_bys`,
   `metric_aggregations`). Axis dimensions must also be listed in the top-level `dimensions`.
 - Requesting `metric_aggregations` (`TOTAL`, `MINIMUM`, `MAXIMUM`, `COUNT`) adds `aggregates`
-  rows (totals, etc.) to the response.
+  rows (totals, etc.) to the response — but only when `pivots` has 2 or more entries. Confirmed
+  in practice: with a single pivot, GA4 silently returns no `aggregates` at all (no error). Add a
+  second pivot over any dimension to unlock it.
 - The response's `pivot_axes` is **per-axis** truncation info (`returned_values`,
   `total_row_count`, `truncated`, in the same order as `pivots`). If any axis was truncated,
   the top-level `truncated` also becomes true, so describe that axis as "based on the top N"
@@ -171,8 +173,9 @@ Shorthand (single-cohort) example:
 ```
 - `granularity` (DAILY/WEEKLY/MONTHLY), `date_range` (the cohort acquisition period), and
   `offsets` (the elapsed window to observe, `{start,end}`) are required. `dimension`
-  (default `firstSessionDate`) and `accumulate` (whether to accumulate, default false) are
-  optional.
+  (default `firstSessionDate`) is optional. **`accumulate` must stay false** — `true` requires
+  `runPivotReport`, which this script never uses, so GA4 always rejected it; it is now caught
+  locally. Add up `cohortActiveUsers` across offsets yourself for a cumulative total.
 - To compare multiple cohorts at once, use full control and specify `cohort_spec`
   (`cohorts`, `cohorts_range`, `cohort_report_settings`) directly.
 - The `cohort`/`cohortNthDay/Week/Month` dimensions and the default metric

@@ -73,9 +73,33 @@ def check_client_type(client_path):
             "Application type: Desktop app'. (A web client will get all the way "
             "to the browser and then fail with redirect_uri_mismatch.)",
         )
+    # Everything below used to collapse into one generic message that dumped
+    # the raw JSON key names at a marketer. The two shapes named here are the
+    # ones people actually land on, and each needs a different correction.
+    if data.get("type") == "service_account" or (
+        "private_key" in data and "client_email" in data
+    ):
+        raise ClientFileError(
+            "This is a service account key, not an OAuth client — "
+            "this login method signs in as you, not as a service account.",
+            "Ask your administrator for the desktop app OAuth client JSON instead "
+            "(Google Cloud console -> APIs & Services -> Credentials -> 'Create OAuth "
+            "client ID -> Application type: Desktop app'). Service accounts are what "
+            "most GA4 API tutorials use, so this is an easy one to grab by mistake — "
+            "they can also work with GA4, but only after being granted access to the "
+            "property, which this skill does not set up.",
+        )
+    if "refresh_token" in data or "token" in data:
+        raise ClientFileError(
+            "This looks like a login token (.ga4/token.json), not the OAuth client file.",
+            "The two files are different: token.json is created by logging in, while "
+            "oauth_client.json comes from your administrator. If they got swapped, put "
+            "the administrator's file back at .ga4/oauth_client.json and log in again.",
+        )
     raise ClientFileError(
         f"Could not find client info in oauth_client.json (keys: {sorted(data)}).",
-        "Confirm with your administrator that this is the desktop app client JSON.",
+        "Confirm with your administrator that this is the desktop app client JSON — "
+        "it should have an 'installed' section at the top level.",
     )
 
 

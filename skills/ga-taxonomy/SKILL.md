@@ -37,7 +37,7 @@ The audience is **non-technical marketers**. Follow these rules:
 - **Explain "what/why" in one line at every step.**
 - **Do the heavy lifting for the user.** Handle file placement and command execution
   yourself whenever possible.
-- Prefer the operational template header (8 columns), but **column names/order can differ
+- Prefer the operational template header (9 columns), but **column names/order can differ
   slightly — the alias dictionary auto-recognizes them.** If auto-recognition is ambiguous,
   the parser emits `needs_mapping`; map the columns with `--map "original-header=canonical-field,..."`
   and re-run to correct it (this is a mapping fix, not a rejection).
@@ -101,6 +101,22 @@ needed to read the taxonomy sheet"), re-check, then proceed. Don't ask the marke
        That means there is no way to roll back, so instead of pointing to a recovery path
        that doesn't exist, tell the user the taxonomy needs to be re-parsed from the
        original file.
+   - **If `warnings` is present, work through it with the user before moving on.** Parsing
+     succeeded, but each entry silently corrupts a later step if ignored.
+     - `unrecognized_scopes`: the scope column was filled in with a word this parser doesn't
+       know, so those parameters ended up with no scope at all. Don't guess the scope — show
+       the user the exact values it couldn't read and the recognized vocabulary, have the sheet
+       corrected, and re-parse. Left alone, the comparison step reports these as "scope not
+       stated" and suggests adding a scope column the user already has, which reads as the tool
+       being broken.
+     - `case_only_duplicate_events`: see below.
+   - **If `case_only_duplicate_events` is present, ask the user before moving
+     on.** Two event names differing only by case (e.g. `Purchase` vs `purchase`) were kept as
+     separate events, and their parameters were split between them. GA4 sends one exact name,
+     so this is nearly always a typo in the sheet. Don't pick a casing yourself — ask which one
+     is actually being collected (`ga4_events.py list` shows what GA4 really has), have the
+     sheet corrected, and re-parse. If it's left as is, the unused casing will later show up in
+     the comparison step as "defined but not collected" and look like a broken implementation.
    - Even when a single sheet mixes events, common parameters, and user properties, rows
      are read separately. A vertically merged cell (blank) has its category filled in from
      the previous value.
@@ -116,8 +132,13 @@ needed to read the taxonomy sheet"), re-check, then proceed. Don't ask the marke
      then re-run with `--sheet "<tab name>"`. Don't pick a tab on your own.
    - If `needs_mapping:true`, automatic column recognition failed. Look at `sheets[].headers`
      in the response and map each column to a canonical field (category, event_label,
-     ga4_name, event_description, param_name, param_type, param_description, param_example),
-     then re-run with `--map "original-header=canonical-field,..."`.
+     ga4_name, event_description, param_name, param_type, param_description, param_example,
+     param_scope), then re-run with `--map "original-header=canonical-field,..."`.
+   - If `needs_mapping:true` **with `unmapped_headers` present**, the event columns were
+     recognized but the parameter columns were not, so every parameter would have been
+     dropped. Look at `unmapped_headers` and `mapped_fields`, decide which unmapped header
+     is the parameter-name column, and re-run with `--map`. Do not treat this as "this
+     taxonomy has no parameters" — it means the columns were not recognized.
    - If Google Sheets access fails with a permission/scope error, guide the user to
      **re-login via ga-auth** (granting spreadsheet permission).
 3. If connected, continue to the live-data comparison (Scenario D).
@@ -138,7 +159,7 @@ needed to read the taxonomy sheet"), re-check, then proceed. Don't ask the marke
 
 ## Scenario C: Empty state + brand new (no data collected yet)
 1. Guide the write-up with `assets/taxonomy_template.{csv,xlsx}` and
-   `references/taxonomy-guide.md` (the operational 8-column template is recommended;
+   `references/taxonomy-guide.md` (the operational 9-column template is recommended;
    column names/order can differ slightly, since auto-recognition and `--map` can correct
    it).
    Suggest both standard GA4 events (purchase, sign_up, login, etc.) and custom events
@@ -174,7 +195,13 @@ needed to read the taxonomy sheet"), re-check, then proceed. Don't ask the marke
      `click_button_consulting_group`).
      Not a missing implementation but a typo/rename, so fix the taxonomy side.
    - `collected_but_undefined`: **Collected but not defined** -> missing documentation or a
-     non-standard event.
+     non-standard event. This is the real signal — GA4's automatically collected/enhanced
+     measurement events (`page_view`, `session_start`, etc.) have already been filtered out
+     into `auto_collected_undocumented`, so everything here is worth documenting.
+   - `auto_collected_undocumented`: Collected but not defined, and also one of GA4's
+     automatically collected/enhanced measurement events (see `AUTO_COLLECTED_EVENTS` in
+     `taxonomy_schema.py`). Mention the count in passing; don't itemize these to the user or
+     tell them to document each one — that's expected, not a gap.
    - `defined_and_collected`: Normal.
    - If `cache_hint` is present, the live-data cache is stale or its age is unknown. Fetch
      again with `ga4_events.py list` before reporting the reconciliation result.
@@ -185,6 +212,17 @@ needed to read the taxonomy sheet"), re-check, then proceed. Don't ask the marke
      not registered as a custom dimension/metric, so it **cannot be queried in analysis.**
      Guide the user to register it in GA4 Admin -> Custom Definitions. Until registered,
      this parameter can't be broken out or filtered on.
+   - **Check `scope` before giving registration advice.** A parameter with `scope: "item"`
+     must be registered with the scope set to **Item** in GA4 Admin, not Event. Telling a
+     marketer to register an item-scoped parameter as event-scoped produces a custom
+     dimension that cannot break out per-product data.
+   - `standard_metric` (with `note`): queryable without registration, but the value is an
+     aggregate over the items array (`itemRevenue`, `itemsPurchased`), not the raw
+     per-item figure. Say so — don't present it as an exact match for the parameter.
+   - `ambiguous: true`: the taxonomy did not state the scope and the parameter is not
+     registered, so it was treated as event scope. Relay the accompanying `hint`: ask the
+     user to add an `items.` prefix or a scope column. **Do not request registration until
+     the scope is confirmed.**
    - `standard_equivalent`: Queryable via a standard dimension (the `standard_dimension`
      field), so **no registration is needed** — don't tell the user to register it.
      The correspondence table only includes parameters where GA4 **takes that parameter
@@ -220,7 +258,9 @@ needed to read the taxonomy sheet"), re-check, then proceed. Don't ask the marke
     (metric)` / `Not registered — cannot query`) so ga-use doesn't query with the wrong
     name.
     Shows `(Needs confirmation)` if `custom_definitions.json` is missing — fetching it with
-    `custom_dims.py fetch` fills it in.
+    `custom_dims.py fetch` alone does not update an already-generated `taxonomy.md` (only
+    `parse_taxonomy.py` regenerates its contents; `taxonomy_restore.py` merely restores an
+    earlier copy). Fetch it, then **re-parse the taxonomy** (Scenario A step 2) to fill it in.
   - `taxonomy_backups/<timestamp>/`: a copy of `taxonomy.json`+`taxonomy.md` from just
     before parsing (last 5 generations). Rolls back the whole folder if parsing the wrong
     file/sheet wiped out the taxonomy.

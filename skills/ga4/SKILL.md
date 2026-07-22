@@ -51,7 +51,8 @@ Run it with the system `python3` (stdlib only — it must work even without a ve
 | `oauth_client_present` | `.ga4/oauth_client.json` exists (the OAuth client the administrator created) |
 | `token_present` | login complete (token.json + refresh_token) |
 | `property_configured` / `property_id` | GA4 property selection complete |
-| `taxonomy_present` | has an event taxonomy (taxonomy.md) |
+| `taxonomy_present` | `.ga4/taxonomy.md` exists — the file's presence only, not whether it has anything in it |
+| `taxonomy_event_count` | how many events that taxonomy actually holds. **`0` means the file exists but is empty**, which happens when an unfilled template was parsed — treat that as "no taxonomy yet" and route to ga-taxonomy, not to analysis. `null` means the count couldn't be read (missing/unreadable taxonomy.json), so don't conclude anything from it |
 | `venv_present` | `.ga4/venv` is ready (needed for API calls) |
 | `deps_ready` | all libraries used by the three skills are installed. `false` means not installed (**including when the venv itself doesn't exist**); `null` means **the check failed** (installed status unknown — don't assume they're missing) |
 | `missing_packages` | (only when present) `{"skill-name": ["module-name", ...]}` — only what's missing |

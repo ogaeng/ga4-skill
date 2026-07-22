@@ -17,6 +17,7 @@ Realtime supports only a limited set of dimensions/metrics (see references/analy
 from ga4_common import get_data_client
 from ga4_reporting import (
     build_filter_expression,
+    require_string_list,
     build_order_bys,
     check_spec_keys,
     run_cli,
@@ -26,11 +27,19 @@ from ga4_reporting import (
 
 # ---- request assembly ------------------------------------------------------
 
+# Keys _minute_range actually reads, for the per-entry unknown-key check.
+MINUTE_RANGE_KEYS = {"start_minutes_ago", "end_minutes_ago", "name"}
+
+
 def _minute_range(r):
     from google.analytics.data_v1beta.types import MinuteRange
 
     if not isinstance(r, dict):
         raise ValueError(f"minute_ranges item must be an object: {r!r}")
+    # camelCase ("startMinutesAgo") was silently ignored, leaving the window at
+    # its default instead of the requested one — a realtime number for a
+    # different period than the one asked about.
+    check_spec_keys(r, MINUTE_RANGE_KEYS, script="minute_ranges item")
     kw = {}
     if "start_minutes_ago" in r:
         kw["start_minutes_ago"] = r["start_minutes_ago"]
@@ -62,8 +71,10 @@ def build_realtime_request(property_id, spec):
     check_spec_keys(spec, KNOWN_SPEC_KEYS, UNSUPPORTED_KEY_REASONS, "ga4_realtime.py")
     kwargs = {
         "property": f"properties/{property_id}",
-        "dimensions": [Dimension(name=d) for d in spec.get("dimensions", [])],
-        "metrics": [Metric(name=m) for m in spec.get("metrics", [])],
+        "dimensions": [Dimension(name=d)
+                       for d in require_string_list(spec.get("dimensions"), "dimensions")],
+        "metrics": [Metric(name=m)
+                    for m in require_string_list(spec.get("metrics"), "metrics")],
         "limit": spec.get("limit", 100),
     }
     mr = spec.get("minute_ranges")

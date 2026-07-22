@@ -20,6 +20,8 @@ ga4_reporting module.
 """
 from ga4_common import get_data_client
 from ga4_reporting import (
+    build_date_ranges,
+    require_string_list,
     build_filter_expression,
     build_order_bys,
     check_spec_keys,
@@ -96,12 +98,20 @@ def _metric_aggregations(values):
 # dimension must also be in top-level dimensions.
 DIMENSIONLESS_PIVOT_FIELDS = {"dateRange"}
 
+# Keys _pivot actually reads, for the per-entry unknown-key check.
+PIVOT_KEYS = {"field_names", "limit", "offset", "order_bys", "metric_aggregations"}
+
 
 def _pivot(p, all_dimensions):
     from google.analytics.data_v1beta.types import Pivot
 
     if not isinstance(p, dict):
         raise ValueError(f"pivots item must be an object: {p!r}")
+    # Same reasoning as the top-level check_spec_keys: a typo'd or camelCase
+    # key here is silently ignored, so "limt": 5 quietly falls back to the
+    # API's default of 10 and the result looks like a normal (just differently
+    # sized) answer.
+    check_spec_keys(p, PIVOT_KEYS, script="pivots item")
     field_names = p.get("field_names")
     if not field_names:
         raise ValueError(f"pivot requires field_names: {p!r}")
@@ -168,7 +178,7 @@ def build_pivot_request(property_id, spec):
                 "Move the dateRange entry to the end of the pivots array."
             )
 
-    dimensions = list(spec.get("dimensions", []))
+    dimensions = require_string_list(spec.get("dimensions"), "dimensions")
     if "dateRange" in dimensions:
         raise ValueError(
             "Do not put 'dateRange' in dimensions (GA4 constraint) — "
@@ -180,10 +190,9 @@ def build_pivot_request(property_id, spec):
     kwargs = {
         "property": f"properties/{property_id}",
         "dimensions": [Dimension(name=d) for d in dimensions],
-        "metrics": [Metric(name=m) for m in spec.get("metrics", [])],
-        "date_ranges": [
-            DateRange(start_date=r["start_date"], end_date=r["end_date"]) for r in ranges
-        ],
+        "metrics": [Metric(name=m)
+                    for m in require_string_list(spec.get("metrics"), "metrics")],
+        "date_ranges": build_date_ranges(ranges),
         "pivots": [_pivot(p, dimensions) for p in pivots],
     }
     _check_filter_fields(spec)

@@ -40,6 +40,15 @@ A key not in the table below is caught as an error before the API call, with gui
 `dimensionFilter`, `orderBys`), but these scripts only recognize snake_case. Using camelCase is
 caught as an error with the correct name to use instead — fix it per the guidance and retry.
 
+This applies **inside nested objects too**, not just at the top level: `order_bys[]` entries,
+filter conditions, `date_ranges[]`, `pivots[]`, `steps[]`, `funnel_breakdown`, `minute_ranges[]`,
+the `metrics[]` object form, the leaves inside a funnel step's `filter_expression`, and every
+cohort sub-object (`cohorts[]`, `cohorts_range`, `offsets`, `date_range`, `cohort_report_settings`)
+all reject unknown/camelCase keys the same way. That matters because a silently
+ignored nested key doesn't merely drop a detail — it can invert the answer. `{"metric": "...",
+"descending": true}` in `order_bys` used to sort **ascending** (since `desc` defaults to false),
+so a "top 3 by revenue" query returned the three *worst* performers and looked completely normal.
+
 **Cohort dates must be absolute only.** Unlike other reports, which accept relative dates like
 `28daysAgo`/`today`, cohort's `date_range` cannot (GA4 constraint). Use `2026-06-01`-style dates.
 
@@ -61,7 +70,8 @@ common question asked, so this mistake fails silently with a plausible-looking n
 
 If the response carries `non_additive_metrics` and `note`, those metrics fall into this category.
 **If you need a true total, don't sum rows — query again for the same period with no `dimensions`.**
-(For pivot, `metric_aggregations: ["TOTAL"]` is another way to get an `aggregates` row.)
+(For pivot, `metric_aggregations: ["TOTAL"]` is another way to get an `aggregates` row —
+but only with 2 or more `pivots` entries; see the note under "Pivot" below.)
 
 ## Commonly used dimensions/metrics
 - Dimensions: `date`, `eventName`, `pagePath`, `deviceCategory`, `sessionSource`, `country`
@@ -234,6 +244,10 @@ Request spec:
 - Each entry in `pivots` is one axis. The dimension(s) in `field_names` (required) must also be present in top-level `dimensions`.
 - Per-pivot optional fields: `limit` (defaults to the API default of 10), `offset`, `order_bys` (same syntax as runReport), `metric_aggregations`.
 - `metric_aggregations`: `TOTAL`, `MINIMUM`, `MAXIMUM`, `COUNT`. When requested, an `aggregates` row is added to the response (the axis dimension value there is a special value like `RESERVED_TOTAL`).
+  **Confirmed in practice: this requires 2 or more entries in `pivots[]`.** With a single pivot, GA4 silently
+  returns zero `aggregates` rows — no error, the `aggregates` key just doesn't appear in the response, which
+  reads the same as "nothing requested." Use the 2-pivot shape shown in the example below (a second pivot
+  over any dimension, even one you don't otherwise care about, is enough to unlock the total row).
 - Filter/order syntax is the same as runReport. The response's `rows` is the cross-tab flattened out over every cell.
 - **Period comparison**: give 2 or more `date_ranges` and add `{"field_names": ["dateRange"]}` as the **last** entry in `pivots[]` (GA4 constraint: the date_range axis must be last). Warning: `dateRange` still must never go in top-level `dimensions` here either — that causes a 400. An out-of-order entry, or putting it in dimensions, is caught and explained locally before the API call.
 
@@ -309,7 +323,13 @@ Only `cohort`-prefixed metrics are allowed (a general metric like `eventCount` i
 - `cohortTotalUsers`: the total number of users in the cohort (regardless of offset, useful as a denominator).
 
 ### accumulate
-`false` (default) returns only the value for each Nth offset (e.g. the number of users who returned specifically in week 1). `true` returns a **cumulative** value from 0 through that Nth offset (e.g. the week-2 value = the cumulative number of users active at least once during weeks 0, 1, or 2).
+Must stay `false` (the default). In GA4 the field means "return a **cumulative** value from 0 through
+that Nth offset", but **`true` only works via `runPivotReport`, and this script always calls
+`runReport`** — so it can never succeed here. Confirmed live: GA4 rejects it 100% of the time with
+`400 Accumulate is not supported in report request; use pivot report request.` This is now caught
+locally before the API call (both in the shorthand form and in
+`cohort_spec.cohort_report_settings`). If you need a cumulative total, request the offsets you care
+about and add up `cohortActiveUsers` across them yourself.
 
 ### Interpreting the response
 `rows` contains `cohort` (the shorthand default is `Cohort`; with `name` given it's that value; with multiple cohorts, each `name`), the Nth dimension (e.g. `cohortNthWeek`), and the metric. Nth=0 is the acquisition point itself (the day/week/month of signup), and Nth=1 is the value for users who returned in the following offset. To get a retention rate, compute `cohortActiveUsers / cohortTotalUsers` (at Nth=0) yourself.
@@ -318,6 +338,7 @@ Only `cohort`-prefixed metrics are allowed (a general metric like `eventCount` i
 - A cohort `name` cannot start with `cohort_` (GA4 constraint). A violation is caught and explained locally before the API call.
 - Passing top-level `date_ranges` is rejected — cohort specifies the acquisition period via `date_range` (shorthand) or `cohort_spec.cohorts[].date_range` (full control).
 - A non-`cohort`-prefixed metric like `eventCount` is rejected — only cohort-specific metrics like `cohortActiveUsers`/`cohortTotalUsers` are allowed.
+- `accumulate: true` is rejected (see "accumulate" above) — it requires `runPivotReport`, which this script never uses, so it always failed at the API. Sum the offsets yourself instead.
 
 ### Example run
 ```bash
@@ -389,6 +410,62 @@ is explained and it's blocked):
 echo '{"steps":[{"name":"Page view","event_name":"page_view"},{"name":"Add to cart","event_name":"add_to_cart"},{"name":"Purchase","event_name":"purchase"}],"date_ranges":[{"start_date":"28daysAgo","end_date":"today"}],"funnel_breakdown":{"dimension":"deviceCategory","limit":5}}' \
   | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_funnel.py
 ```
+
+## E-commerce analysis recipes
+
+Patterns below are confirmed against a live production e-commerce property. Each one calls out the
+mistake that looks plausible but is wrong, not just the working shape.
+
+### Item revenue / item performance (`ga4_query.py`)
+Standard item-scoped dimensions/metrics (`itemCategory`, `itemName`, `itemId`, `itemRevenue`,
+`itemsPurchased`, `itemsViewed`, ...) are queryable without any registration — see "Custom
+definitions" above for the item-scoped custom ones (`customItem:`).
+```bash
+echo '{"dimensions":["itemCategory"],"metrics":["itemRevenue","itemsPurchased"],"date_ranges":[{"start_date":"30daysAgo","end_date":"today"}],"order_bys":[{"metric":"itemRevenue","desc":true}]}' \
+  | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_query.py
+```
+> Warning: **item-scoped dimension values can carry raw HTML entities** if that's how the site's
+> ecommerce implementation set them (observed on a live property: `itemCategory` values like
+> `"Tours &amp; Tickets"` — a literal `&amp;`, not a decoded `&`). Filtering by the human-readable
+> form (`"Tours & Tickets"`)
+> silently returns zero rows — no error, since it's a perfectly valid filter, it just doesn't match
+> anything. If a category/name filter unexpectedly returns nothing, re-query without the filter
+> first and copy the exact value as GA4 returns it, HTML entities included.
+
+### Cart-to-purchase funnel, filtered to one device (`ga4_funnel.py`)
+The natural-looking mistake is mixing a step's `field`/`event_name` mode with a top-level `and` —
+that combination is now rejected locally (confirmed live: it used to silently drop the added
+condition and report the *unfiltered* number instead, e.g. "mobile purchases" measuring all
+purchases). To combine an event with another condition, use `filter_expression` and put **every**
+condition inside the `and`/`or`/`not` list — nothing sits alongside it:
+```bash
+# Correct: everything nested inside filter_expression's and[]
+echo '{"steps":[{"name":"Add to cart","event_name":"add_to_cart"},{"name":"Mobile purchase","filter_expression":{"and":[{"event_name":"purchase"},{"field":"deviceCategory","value":"mobile"}]}}],"date_ranges":[{"start_date":"30daysAgo","end_date":"today"}]}' \
+  | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_funnel.py
+```
+The same rule applies to `dimension_filter`/`metric_filter` on the other four scripts: don't put a
+`field`/`metric` key next to a top-level `and`/`or`/`not` — nest it inside instead. Both shapes are
+now caught locally with a message naming the fix if you get it backwards.
+
+### Revenue by category, with a grand total (`ga4_pivot.py`)
+`metric_aggregations: ["TOTAL"]` only populates the `aggregates` array when `pivots` has **2 or
+more entries** (confirmed live: with a single pivot, GA4 returns an empty `aggregates` with no
+error — it silently looks like the option did nothing). Add a second pivot over any dimension —
+even one you don't otherwise care about — to unlock it:
+```bash
+echo '{"dimensions":["itemCategory","deviceCategory"],"metrics":["itemRevenue"],"pivots":[{"field_names":["itemCategory"],"limit":10,"order_bys":[{"metric":"itemRevenue","desc":true}],"metric_aggregations":["TOTAL"]},{"field_names":["deviceCategory"],"limit":5}],"date_ranges":[{"start_date":"30daysAgo","end_date":"today"}]}' \
+  | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_pivot.py
+```
+
+### "How many purchasers?" — additive vs. deduplicated metrics
+`transactions`, `itemRevenue`, `purchaseRevenue`, `itemsPurchased` and similar count/sum metrics
+are safe to sum across a dimension split. **`totalPurchasers` is not** — like `activeUsers`, it's a
+deduplicated unique-person count, so summing it across `date` or `deviceCategory` overstates the
+true total (a purchaser active on multiple days/devices is counted once per row; confirmed live,
++4% on a date split). The response carries `non_additive_metrics`/`note` when this applies — if a
+true total is needed, re-query the same period with no dimensions instead of summing rows.
+`firstTimePurchasers` is the exception that looks similar but isn't: a first purchase happens in
+exactly one row, so summing it is safe (also confirmed live).
 
 ## Common output keys
 

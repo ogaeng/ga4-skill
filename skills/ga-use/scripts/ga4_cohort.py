@@ -8,7 +8,8 @@ Shorthand form (single cohort):
   "date_range": {"start_date": "2026-06-01", "end_date": "2026-06-28"},
   "offsets": {"start": 0, "end": 4},
   "dimension": "firstSessionDate",       // cohort-defining dimension (default firstSessionDate)
-  "accumulate": false,
+  "accumulate": false,                   // must stay false — true only works via runPivotReport,
+                                          // which this script does not use (rejected locally)
   "metrics": ["cohortActiveUsers"],      // auto-filled if omitted
   "dimensions": [], ...
 }
@@ -28,6 +29,7 @@ import re
 from ga4_common import get_data_client
 from ga4_reporting import (
     build_filter_expression,
+    require_string_list,
     build_order_bys,
     check_spec_keys,
     run_cli,
@@ -35,6 +37,15 @@ from ga4_reporting import (
 )
 
 ABSOLUTE_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+# Keys each nested cohort object actually reads, for the unknown-key checks.
+# Silently ignoring one here means the cohort is defined differently than
+# asked (a dropped `dimension` silently falls back to firstSessionDate).
+COHORT_ITEM_KEYS = {"name", "dimension", "date_range"}
+COHORTS_RANGE_KEYS = {"granularity", "start_offset", "end_offset"}
+COHORT_DATE_RANGE_KEYS = {"start_date", "end_date"}
+OFFSETS_KEYS = {"start", "end"}
+COHORT_SETTINGS_KEYS = {"accumulate"}
 
 GRANULARITY_NTH = {
     "DAILY": "cohortNthDay",
@@ -79,6 +90,10 @@ def _date_range(dr, where):
 
     if not isinstance(dr, dict):
         raise ValueError(f"{where} must be an object: {dr!r}")
+    # The shared build_date_ranges validates its keys; this cohort-only date
+    # object was the inconsistent one left over (found by mechanically
+    # enumerating dict-reading sites).
+    check_spec_keys(dr, COHORT_DATE_RANGE_KEYS, script=where)
     if "start_date" not in dr or "end_date" not in dr:
         raise ValueError(f"{where} requires start_date and end_date: {dr!r}")
     # Other reports accept relative dates like "28daysAgo"/"today", but cohort
@@ -96,6 +111,23 @@ def _date_range(dr, where):
     return DateRange(start_date=dr["start_date"], end_date=dr["end_date"])
 
 
+def _check_accumulate(value, where):
+    """accumulate: true is a real GA4 CohortReportSettings field, but it only
+    works with runPivotReport — this script always issues a plain runReport
+    (see run_cohort_report). Confirmed live: it is rejected 100% of the time,
+    for any other input, with "Accumulate is not supported in report request;
+    use pivot report request." Catch it locally with the reason instead of
+    letting every attempt hit the API for an opaque late error.
+    """
+    if value:
+        raise ValueError(
+            f"{where}: accumulate=true is not supported here (GA4 constraint) — it only works "
+            "with runPivotReport, and this script always uses runReport. Leave accumulate "
+            "false/omitted and add up cohortActiveUsers across the offsets you care about "
+            "yourself if you need a cumulative total."
+        )
+
+
 def _cohort_spec_from_shorthand(spec):
     from google.analytics.data_v1beta.types import (
         Cohort,
@@ -111,7 +143,10 @@ def _cohort_spec_from_shorthand(spec):
     if "date_range" not in spec:
         raise ValueError("The shorthand form requires date_range (the cohort acquisition period).")
     offsets = spec.get("offsets")
-    if not isinstance(offsets, dict) or "start" not in offsets or "end" not in offsets:
+    if not isinstance(offsets, dict):
+        raise ValueError('offsets requires start and end: e.g. {"start":0,"end":4}.')
+    check_spec_keys(offsets, OFFSETS_KEYS, script="offsets")
+    if "start" not in offsets or "end" not in offsets:
         raise ValueError('offsets requires start and end: e.g. {"start":0,"end":4}.')
     cohort = Cohort(
         name=_check_cohort_name(spec.get("name") or DEFAULT_COHORT_NAME),
@@ -123,7 +158,10 @@ def _cohort_spec_from_shorthand(spec):
         start_offset=offsets["start"],
         end_offset=offsets["end"],
     )
-    settings = CohortReportSettings(accumulate=bool(spec.get("accumulate", False)))
+    _check_accumulate(spec.get("accumulate"), "accumulate")
+    # Always False past _check_accumulate — stated plainly rather than read
+    # back from the spec, which would imply the value still varies.
+    settings = CohortReportSettings(accumulate=False)
     cohort_spec = CohortSpec(
         cohorts=[cohort],
         cohorts_range=cohorts_range,
@@ -154,6 +192,7 @@ def _cohort_spec_from_full(cs):
         raise ValueError("cohort_spec.cohorts_range is required.")
     if not isinstance(cr, dict):
         raise ValueError(f"cohort_spec.cohorts_range must be an object: {cr!r}")
+    check_spec_keys(cr, COHORTS_RANGE_KEYS, script="cohort_spec.cohorts_range")
     granularity = cr.get("granularity")
     if not granularity:
         raise ValueError(
@@ -167,6 +206,7 @@ def _cohort_spec_from_full(cs):
     for c in cohorts:
         if not isinstance(c, dict):
             raise ValueError(f"cohort item must be an object: {c!r}")
+        check_spec_keys(c, COHORT_ITEM_KEYS, script="cohort item")
         if "date_range" not in c:
             raise ValueError(f"cohort requires date_range: {c!r}")
         built.append(Cohort(
@@ -184,9 +224,10 @@ def _cohort_spec_from_full(cs):
     if settings is not None:
         if not isinstance(settings, dict):
             raise ValueError(f"cohort_report_settings must be an object: {settings!r}")
-        kwargs["cohort_report_settings"] = CohortReportSettings(
-            accumulate=bool(settings.get("accumulate", False))
-        )
+        check_spec_keys(settings, COHORT_SETTINGS_KEYS, script="cohort_report_settings")
+        _check_accumulate(settings.get("accumulate"), "cohort_report_settings.accumulate")
+        # Always False past the check above (see the shorthand path's note).
+        kwargs["cohort_report_settings"] = CohortReportSettings(accumulate=False)
     return CohortSpec(**kwargs), granularity
 
 
@@ -232,7 +273,7 @@ def build_cohort_request(property_id, spec):
     nth = GRANULARITY_NTH[granularity]
 
     # Default metric + cohort-prefix validation
-    metrics = list(spec.get("metrics") or [DEFAULT_METRIC])
+    metrics = require_string_list(spec.get("metrics"), "metrics") or [DEFAULT_METRIC]
     bad = [m for m in metrics if not m.startswith("cohort")]
     if bad:
         raise ValueError(
@@ -241,7 +282,7 @@ def build_cohort_request(property_id, spec):
         )
 
     # Auto-inject dimension + validate a mismatched Nth
-    dimensions = list(spec.get("dimensions", []))
+    dimensions = require_string_list(spec.get("dimensions"), "dimensions")
     wrong_nth = [d for d in dimensions if d in ALL_NTH and d != nth]
     if wrong_nth:
         raise ValueError(

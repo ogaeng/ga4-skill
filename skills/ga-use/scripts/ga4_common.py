@@ -111,6 +111,21 @@ PERMISSION_HINT = (
     "(Neither is fixed by logging in again.)"
 )
 
+# GA4 rejects a malformed property ID differently from an inaccessible one:
+# "400 Invalid property ID: G-ABC123. A numeric Property ID is required."
+# That used to fall through to GENERIC_HINT, which points at authentication —
+# the wrong direction entirely, since the credentials are fine and the saved
+# config is what's broken. ga4_auth.py validates this at save time, but a
+# config written by an older version (which saved whatever it was given) or
+# hand-edited since never went through that check.
+INVALID_PROPERTY_ID_HINT = (
+    "The saved property ID is not a valid GA4 property ID (it must be digits only,\n"
+    "e.g. 123456789). This is a problem with .ga4/config.json, not with your login.\n"
+    "Reselect the property with the ga-auth skill, which validates the ID before\n"
+    "saving it. If you have the GA4 web UI open, the ID is also in its URL right\n"
+    "after the /p."
+)
+
 QUOTA_HINT = (
     "The API request quota has been exceeded.\n"
     "If you sent several queries at once, send them one at a time (there is a\n"
@@ -125,6 +140,24 @@ INVALID_FIELD_HINT = (
     f"  .ga4/venv/bin/python {sibling_script('ga-use', 'ga4_metadata.py')} get-metadata\n"
     "Display names in the GA4 UI differ from API names (for example, 'Conversions'\n"
     "in the UI is keyEvents in the API)."
+)
+
+# Realtime's error body links to .../realtime-api-schema (confirmed live) —
+# a signal that's already in the message, so no extra context needs to be
+# threaded through the call chain to tell this apart from a regular-report
+# field error. Distinct from INVALID_FIELD_HINT above: get-metadata queries
+# the regular Data API's metadata endpoint, which has a much larger field
+# list than realtime supports (e.g. event-scoped custom metrics work in
+# ga4_query.py but are rejected by ga4_realtime.py) — pointing a realtime
+# error at get-metadata would show the failing field as "valid" and send
+# the marketer (or Claude) in circles instead of at the real fix.
+REALTIME_INVALID_FIELD_HINT = (
+    "Realtime reports (ga4_realtime.py) support only a small, fixed set of dimensions/metrics —\n"
+    "much smaller than regular reports, and event-scoped custom metrics/dimensions are not\n"
+    "supported at all. get-metadata reflects the regular Data API's full list, so it will show\n"
+    "this field as valid even though realtime rejects it. Check the 'Valid realtime\n"
+    "dimensions/metrics' list in references/analysis-guide.md instead, or switch to\n"
+    "ga4_query.py if you don't need live (last-30-minutes) data."
 )
 
 COHORT_MISUSE_HINT = (
@@ -208,6 +241,8 @@ def format_api_error(exc) -> dict:
         or "invalid authentication credentials" in low   # observed on 401
     ):
         hint = RELOGIN_HINT
+    elif "invalid property id" in low:
+        hint = INVALID_PROPERTY_ID_HINT
     elif (
         "does not have sufficient permissions" in low      # Data API, observed
         or "caller does not have permission" in low        # Admin API, observed
@@ -217,8 +252,18 @@ def format_api_error(exc) -> dict:
         hint = QUOTA_HINT
     elif "cohortspec" in low:
         hint = COHORT_MISUSE_HINT
-    elif "start_date must be" in low:
+    # Full phrase, not just "start_date must be" — ga4_cohort.py's own local
+    # validation raises "...start_date must be in YYYY-MM-DD format..." for
+    # relative dates, which used to collide with this branch and show the
+    # wrong "reversed date range" hint for an unrelated problem.
+    elif "start_date must be less than or equal to end_date" in low:
         hint = DATE_RANGE_HINT
+    # Must come before the general "is not a valid metric/dimension" branch
+    # below — realtime's own invalid-field errors also contain that phrase,
+    # so checking the more specific realtime-api-schema signal first is what
+    # makes this branch reachable at all.
+    elif "realtime-api-schema" in low:
+        hint = REALTIME_INVALID_FIELD_HINT
     elif (
         "is not a valid metric" in low
         or "is not a valid dimension" in low

@@ -7,30 +7,19 @@ import json
 import sys
 
 from ga4_common import collected_events_path, ga4_dir
-from taxonomy_schema import OPERATIONAL_HEADERS
+from taxonomy_schema import AUTO_COLLECTED_EVENTS, OPERATIONAL_HEADERS
 
-# Built-in dictionary of standard descriptions for GA4's automatically collected /
-# enhanced measurement events.
-AUTO_EVENTS = {
-    "first_visit": "When a user visits for the first time",
-    "session_start": "When a session starts",
-    "page_view": "When a page is viewed",
-    "scroll": "When the user scrolls to the bottom of the page (90%)",
-    "user_engagement": "When the page is active in the foreground",
-    "form_start": "When a user first interacts with a form",
-    "form_submit": "When a form is submitted",
-    "click": "When a link leading off-site is clicked",
-    "view_search_results": "When an on-site search is performed",
-    "video_start": "When video playback starts",
-    "video_progress": "When video playback reaches a progress checkpoint",
-    "video_complete": "When video playback finishes",
-    "file_download": "When a file is downloaded",
-}
+# Standard descriptions for GA4's automatically collected / enhanced
+# measurement events, keyed by event name. taxonomy_schema.AUTO_COLLECTED_EVENTS
+# is the single source of truth (also used by taxonomy_diff.py) — see its
+# docstring/comment there.
+AUTO_EVENTS = AUTO_COLLECTED_EVENTS
 
 
 def build_draft_rows(collected):
-    # The 8-column operational template: Category, Event Label, GA4 Event Name, Description,
-    #                                    Parameter Name, Parameter Type, Parameter Description, Example Value
+    # The 9-column operational template: Category, Event Label, GA4 Event Name, Description,
+    #                                    Parameter Name, Parameter Type, Parameter Description,
+    #                                    Example Value, Parameter Scope
     rows = [list(OPERATIONAL_HEADERS)]
     for ev in collected:
         if not isinstance(ev, dict):
@@ -44,7 +33,15 @@ def build_draft_rows(collected):
             category, desc = "(Uncategorized)", ""
         # What's actually collected only has the collection key, so both the event label and
         # GA4 event name are filled with name (the marketer fills in the label later).
-        rows.append([category, name, name, desc, "", "", "", ""])
+        # Row width must track OPERATIONAL_HEADERS (len(...) - filled, not a hand-counted
+        # literal), so a column added or removed at the END of the template keeps rows the
+        # right length without a manual edit here. `filled` is still positional (indices
+        # 0-3 = category/label/ga4_name/description), so this does NOT guard against a
+        # column inserted or reordered in the MIDDLE of OPERATIONAL_HEADERS -- that would
+        # silently misalign the filled values while row length still matches the header
+        # and the length-parity test still passes.
+        filled = [category, name, name, desc]
+        rows.append(filled + [""] * (len(OPERATIONAL_HEADERS) - len(filled)))
     return rows
 
 

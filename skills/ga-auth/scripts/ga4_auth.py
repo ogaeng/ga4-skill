@@ -28,6 +28,41 @@ FALLBACK_HINT = (
 )
 PROPERTIES_PREFIX = "properties/"
 
+# The GA4 web UI puts the property ID straight into its own URL as `p<digits>`
+# (…/analytics/web/#/p123456789/reports/…). Asked "what's your property ID?",
+# pasting that URL is the single most natural thing a marketer does — the
+# number is right there in what they pasted, so rejecting it with a generic
+# "must be numeric" is a failure to read available input, not a real
+# ambiguity. Matches the bare `p123456789` form too.
+GA4_URL_PROPERTY = re.compile(r"(?:^|[/#])p(\d+)(?:[/?#]|$)")
+
+# A value copied out of a spreadsheet cell formatted as a number
+# ("123,456,789"). Matched as a WHOLE grouped number rather than by stripping
+# every separator and re-testing: caught in review, the strip-then-test form
+# silently concatenated two pasted IDs ("123456789\n987654321" ->
+# "123456789987654321") into one bogus value that failed much later as
+# "400 Invalid property ID" — the exact late failure this validation exists
+# to prevent. Copying two cells out of a property list is a real thing to do.
+_GROUPED_NUMBER = re.compile(r"^\d{1,3}(?:[,\s]\d{3})+$")
+
+# Sanity bound on the grouped form only. "123,456,789 987,654,321" — two cells
+# pasted on one line — is a valid group chain by the pattern above, so the
+# pattern alone can't tell it from one number. Real GA4 property IDs run 9-10
+# digits; two of them concatenated is 18+. This is a plausibility check, not a
+# spec: a plain numeric ID never goes through it, so a future longer ID is
+# unaffected.
+_MAX_GROUPED_DIGITS = 15
+
+# Other Google product IDs a marketer may reach for. Each gets its own
+# sentence naming what they actually pasted, rather than the generic
+# "must be numeric" — same treatment the G- measurement ID already had.
+OTHER_ID_FORMS = (
+    ("UA-", "a Universal Analytics property ID (the pre-GA4 product)"),
+    ("GTM-", "a Google Tag Manager container ID"),
+    ("AW-", "a Google Ads conversion ID"),
+    ("DC-", "a Campaign Manager advertiser ID"),
+)
+
 
 def _with_hint(error, hint):
     """A ValueError that carries both error and hint. Follows this repo's shared convention of a hint attribute."""
@@ -45,6 +80,16 @@ def normalize_property_id(raw):
         rest = value[len(PROPERTIES_PREFIX):]
         if NUMERIC_ID.fullmatch(rest):
             return rest          # 'properties/123' is the API path form — accept it quietly
+    # A pasted GA4 UI URL (or the bare p<digits> from it) carries the ID
+    # unambiguously — read it rather than making the user hunt for it.
+    m = GA4_URL_PROPERTY.search(value)
+    if m:
+        return m.group(1)
+    # A spreadsheet-formatted number: unambiguous once the separators are gone.
+    if _GROUPED_NUMBER.fullmatch(value):
+        joined = re.sub(r"[,\s]", "", value)
+        if len(joined) <= _MAX_GROUPED_DIGITS:
+            return joined
     # error says what's wrong, hint says what to do — never repeat the same sentence twice.
     if value.upper().startswith("G-"):
         raise _with_hint(
@@ -53,9 +98,20 @@ def normalize_property_id(raw):
             "and choose from there. You can also check under GA4 Admin -> Property "
             "Settings.",
         )
+    upper = value.upper()
+    for prefix, description in OTHER_ID_FORMS:
+        if upper.startswith(prefix):
+            raise _with_hint(
+                f"{value!r} is {description} — analysis needs a GA4 numeric property ID.",
+                "Get the list of accessible properties with ga4_admin.py list-properties "
+                "and choose from there. You can also check under GA4 Admin -> Property "
+                "Settings.",
+            )
     raise _with_hint(
         f"A property ID must be numeric (e.g. 123456789): {value!r}",
-        "Check the list of accessible properties with ga4_admin.py list-properties.",
+        "Check the list of accessible properties with ga4_admin.py list-properties. "
+        "If you are looking at the GA4 web UI, the ID is also in its URL, right after "
+        "the /p (…/analytics/web/#/p123456789/…) — you can paste that whole URL here.",
     )
 
 

@@ -7,7 +7,7 @@ an alias table. Aliases are stored in normalize() form.
 """
 import re
 
-# Operational template header for generated and draft CSVs (8 columns).
+# Operational template header for generated and draft CSVs (9 columns).
 OPERATIONAL_HEADERS = [
     "Category",
     "Event Label",
@@ -17,6 +17,10 @@ OPERATIONAL_HEADERS = [
     "Parameter Type",
     "Parameter Description",
     "Example Value",
+    # Blank is allowed. When blank, scope is resolved from an `items.` prefix
+    # on the parameter name, and failing that from the registered custom
+    # definitions at classification time.
+    "Parameter Scope",
 ]
 
 # Values are stored in normalize() form (whitespace and punctuation stripped,
@@ -44,7 +48,45 @@ EVENT_FIELD_ALIASES = {
                           "parameterdescription", "paramdescription"],
     "param_example": ["이벤트매개변수값예시", "매개변수값예시", "값예시", "예시",
                       "example", "examplevalue", "samplevalue"],
+    "param_scope": ["범위", "스코프", "적용범위", "매개변수범위", "매개변수스코프",
+                    "scope", "paramscope", "parameterscope"],
 }
+
+# GA4 automatically collected + enhanced measurement events, plus app-stream
+# automatically collected events. Single source of truth: taxonomy_diff.py
+# derives its lookup frozenset from these keys, and taxonomy_draft.py uses
+# these descriptions directly when drafting a taxonomy back from live data.
+# Before this, the two modules each hardcoded their own copy of the same 13
+# web event names with nothing keeping them in sync.
+# The API does not expose "is this auto-collected", so this has to be
+# hardcoded — same pattern as param_naming.STANDARD_EQUIVALENTS. Add an entry
+# only after confirming it in the official documentation.
+AUTO_COLLECTED_EVENTS = {
+    # Web: enhanced measurement / automatically collected
+    "first_visit": "When a user visits for the first time",
+    "session_start": "When a session starts",
+    "page_view": "When a page is viewed",
+    "scroll": "When the user scrolls to the bottom of the page (90%)",
+    "user_engagement": "When the page is active in the foreground",
+    "form_start": "When a user first interacts with a form",
+    "form_submit": "When a form is submitted",
+    "click": "When a link leading off-site is clicked",
+    "view_search_results": "When an on-site search is performed",
+    "video_start": "When video playback starts",
+    "video_progress": "When video playback reaches a progress checkpoint",
+    "video_complete": "When video playback finishes",
+    "file_download": "When a file is downloaded",
+    # App streams: automatically collected
+    "first_open": "When a user opens the app for the first time after installing or reinstalling",
+    "screen_view": "When a screen is displayed in the app",
+    "in_app_purchase": "When a user completes an in-app purchase through the App Store or Play Store",
+    "os_update": "When the device's operating system updates to a new version",
+    "app_update": "When the app updates to a new version and is then opened",
+    "app_remove": "When the app is removed from an Android device (Play Store-detected)",
+    "app_clear_data": "When a user clears the app's data on an Android device",
+    "app_exception": "When the app crashes or throws an exception",
+}
+
 
 USER_PROP_FIELD_ALIASES = {
     "up_name": ["사용자속성명", "속성명", "사용자속성",

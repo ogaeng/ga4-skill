@@ -174,13 +174,25 @@ def dependency_status(venv_python) -> dict:
 # --- >8 --- dependency readiness check (replicated block ends) -----------------------------
 
 
+# A property ID is digits only. `bool(cfg.get("property_id"))` only caught
+# null/empty, so a non-empty but invalid value (a G- measurement ID, a
+# half-edited string) reported property_configured=True — the router then sent
+# the user to analysis, where it fails as "400 Invalid property ID" with a
+# hint about authentication. ga4_auth.py validates this at save time, but a
+# config written by an older version (which saved whatever it was given) or
+# hand-edited since never went through that check. Duplicated verbatim in
+# ga4_status.py and ga_journey.py — fix both together.
+def _property_configured(value) -> bool:
+    return bool(value) and str(value).strip().isdigit()
+
+
 def build_status() -> dict:
     cfg = load_config() or {}
     venv_python = ga4_dir() / "venv" / "bin" / "python"
     status = {
         "oauth_client_present": oauth_client_path().exists(),
         "token_present": has_stored_token(),
-        "property_configured": bool(cfg.get("property_id")),
+        "property_configured": _property_configured(cfg.get("property_id")),
         "property_id": cfg.get("property_id"),
         "venv_present": venv_python.exists(),
     }

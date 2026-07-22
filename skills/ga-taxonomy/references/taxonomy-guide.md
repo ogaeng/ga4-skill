@@ -7,7 +7,7 @@ directory; `.claude/skills` in a Claude Code project). Substitute the actual pat
 The taxonomy can be provided as a **Google Sheets URL**, **Excel (xlsx)**, or **CSV
 (UTF-8)**. The operational template (`assets/taxonomy_template.xlsx`) has two sheets.
 
-**Event sheet (recommended 8 columns):**
+**Event sheet (recommended 9 columns):**
 | Column | Meaning |
 |---|---|
 | Category | Event grouping |
@@ -18,6 +18,7 @@ The taxonomy can be provided as a **Google Sheets URL**, **Excel (xlsx)**, or **
 | Parameter Type | string/int/etc. |
 | Parameter Description | What the parameter means |
 | Example Value | A sample value |
+| Parameter Scope | `item` / `event` / `user` (optional — see "Item-scoped parameters" below) |
 
 **User property sheet (optional):** User Property Name / Type / Description / Example Value.
 
@@ -48,5 +49,26 @@ a permission error, re-login via ga-auth (granting spreadsheet permission).
 ```bash
 .ga4/venv/bin/python {SKILLS_DIR}/ga-taxonomy/scripts/ga4_events.py list --days 30
 python3 {SKILLS_DIR}/ga-taxonomy/scripts/taxonomy_diff.py     # taxonomy (GA4 event name) <-> live data
-python3 {SKILLS_DIR}/ga-taxonomy/scripts/taxonomy_draft.py    # live data -> draft CSV (8 columns)
+python3 {SKILLS_DIR}/ga-taxonomy/scripts/taxonomy_draft.py    # live data -> draft CSV (9 columns)
 ```
+
+## Item-scoped parameters (ecommerce)
+
+Parameters sent inside the ecommerce `items` array are **item-scoped**, and GA4 treats
+them differently from event parameters that merely share a name. Make the distinction
+explicit in your sheet, either way:
+
+- **Prefix the name**: `items.item_name`, `items.price`, `items.sku`
+  (`items[].item_name` and `items[0].item_name` work too)
+- **Or fill the `Parameter Scope` column**: `item` / `event` / `user`
+
+If both are present, the prefix wins.
+
+Leaving both blank is allowed — the scope is then resolved from what is actually
+registered in GA4. But when nothing is registered either, the parameter is reported as
+ambiguous and no registration advice can be given, so stating the scope is worth the
+extra column.
+
+Many item fields need no registration at all: `items.item_id`, `items.item_name`,
+`items.item_category`, `items.item_brand`, `items.item_list_name`, and `items.index` are
+queryable as standard item dimensions.

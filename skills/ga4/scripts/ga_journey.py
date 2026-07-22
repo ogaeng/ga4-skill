@@ -185,6 +185,39 @@ def _read_json(p: Path):
         return None
 
 
+# A property ID is digits only. `bool(cfg.get("property_id"))` only caught
+# null/empty, so a non-empty but invalid value (a G- measurement ID, a
+# half-edited string) reported property_configured=True — the router then sent
+# the user to analysis, where it fails as "400 Invalid property ID" with a
+# hint about authentication. ga4_auth.py validates this at save time, but a
+# config written by an older version (which saved whatever it was given) or
+# hand-edited since never went through that check. Duplicated verbatim in
+# ga4_status.py and ga_journey.py — fix both together.
+def _property_configured(value) -> bool:
+    return bool(value) and str(value).strip().isdigit()
+
+
+def _taxonomy_event_count(d):
+    """How many events the saved taxonomy actually holds, or None if unknown.
+
+    taxonomy_present only says the file exists, and an existing-but-empty
+    taxonomy.md is a real state: pointing the parser at an unfilled template
+    parses "successfully" with zero events and writes the file anyway. The
+    journey then reads as "taxonomy done" and routes on to analysis, which has
+    nothing to map questions against.
+
+    Reported separately rather than folded into taxonomy_present, whose
+    meaning the router's SKILL.md already documents — this adds a signal
+    instead of changing one. None means the count could not be read (missing
+    or unreadable taxonomy.json), which is distinct from a confirmed 0.
+    """
+    data = _read_json(d / "taxonomy.json")
+    if not isinstance(data, dict):
+        return None
+    events = data.get("events")
+    return len(events) if isinstance(events, list) else None
+
+
 def build_journey() -> dict:
     d = ga4_dir()
     token = _read_json(d / "token.json") or {}
@@ -194,9 +227,10 @@ def build_journey() -> dict:
         "ok": True,
         "oauth_client_present": (d / "oauth_client.json").exists(),
         "token_present": bool(token.get("refresh_token")),
-        "property_configured": bool(cfg.get("property_id")),
+        "property_configured": _property_configured(cfg.get("property_id")),
         "property_id": cfg.get("property_id"),
         "taxonomy_present": (d / "taxonomy.md").exists(),
+        "taxonomy_event_count": _taxonomy_event_count(d),
         "venv_present": venv_python.exists(),
     }
     journey.update(dependency_status(venv_python))

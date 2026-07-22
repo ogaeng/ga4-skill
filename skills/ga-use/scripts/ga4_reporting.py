@@ -74,7 +74,33 @@ NUM_OP = {
 }
 
 
+# Keys each filter leaf actually reads. Anything else is a typo or a
+# camelCase spelling, and silently ignoring it changes the result rather than
+# merely losing a detail — see the comment in _dimension_leaf.
+DIMENSION_LEAF_KEYS = {"field", "value", "in_list", "match_type", "case_sensitive"}
+METRIC_LEAF_KEYS = {"metric", "op", "value", "from", "to"}
+
+
 # ---- filter builders -------------------------------------------------------
+
+def filter_value(v, where):
+    """Reject null where a filter comparison value is expected.
+
+    On the string side `str(None)` is the literal text "None", so a null value
+    silently became a filter for rows whose value is the word "None" — which
+    matches nothing, returning a confident zero. Worse, the empty-response note
+    in shape_report_response then reassures the reader that zero is the real
+    answer rather than a broken request. On the numeric side it leaked a raw
+    `TypeError: float() argument must be a string or a real number`.
+    """
+    if v is None:
+        raise ValueError(
+            f"{where} cannot be null. A null comparison value silently becomes the literal "
+            'text "None" (matching nothing) instead of erroring. Provide an actual value, '
+            "or drop the filter entirely if you did not mean to filter."
+        )
+    return v
+
 
 def numeric_value(v):
     from google.analytics.data_v1beta.types import NumericValue
@@ -88,8 +114,15 @@ def numeric_value(v):
 def _dimension_leaf(node):
     from google.analytics.data_v1beta.types import Filter, FilterExpression
 
+    # camelCase here silently changes WHICH ROWS MATCH rather than erroring:
+    # "matchType" leaves match_type at its EXACT default, so a CONTAINS filter
+    # quietly becomes an exact-match one and returns a different (usually much
+    # smaller) set. The official GA4 REST docs use camelCase, and the guide
+    # warns that only snake_case is read — but that protection lived only in
+    # the top-level check_spec_keys, never in the filter leaves.
+    check_spec_keys(node, DIMENSION_LEAF_KEYS, script="dimension filter condition")
     field = node["field"]
-    case_sensitive = bool(node.get("case_sensitive", False))
+    case_sensitive = as_bool(node.get("case_sensitive"), "case_sensitive")
     if "in_list" in node:
         values = node["in_list"]
         # A string would silently be split character-by-character into a bogus
@@ -99,7 +132,7 @@ def _dimension_leaf(node):
         return FilterExpression(filter=Filter(
             field_name=field,
             in_list_filter=Filter.InListFilter(
-                values=[str(v) for v in values],
+                values=[str(filter_value(v, "in_list entry")) for v in values],
                 case_sensitive=case_sensitive,
             ),
         ))
@@ -117,7 +150,7 @@ def _dimension_leaf(node):
         field_name=field,
         string_filter=Filter.StringFilter(
             match_type=match_type,
-            value=str(node["value"]),
+            value=str(filter_value(node["value"], "dimension filter value")),
             case_sensitive=case_sensitive,
         ),
     ))
@@ -126,6 +159,7 @@ def _dimension_leaf(node):
 def _metric_leaf(node):
     from google.analytics.data_v1beta.types import Filter, FilterExpression
 
+    check_spec_keys(node, METRIC_LEAF_KEYS, script="metric filter condition")
     metric = node["metric"]
     op = node.get("op")
     if op == "between":
@@ -134,8 +168,8 @@ def _metric_leaf(node):
         return FilterExpression(filter=Filter(
             field_name=metric,
             between_filter=Filter.BetweenFilter(
-                from_value=numeric_value(node["from"]),
-                to_value=numeric_value(node["to"]),
+                from_value=numeric_value(filter_value(node["from"], "between's from")),
+                to_value=numeric_value(filter_value(node["to"], "between's to")),
             ),
         ))
     if "value" not in node:
@@ -145,7 +179,7 @@ def _metric_leaf(node):
             field_name=metric,
             numeric_filter=Filter.NumericFilter(
                 operation=Filter.NumericFilter.Operation["EQUAL"],
-                value=numeric_value(node["value"]),
+                value=numeric_value(filter_value(node["value"], "metric filter value")),
             ),
         ))
         return FilterExpression(not_expression=eq)
@@ -155,7 +189,7 @@ def _metric_leaf(node):
         field_name=metric,
         numeric_filter=Filter.NumericFilter(
             operation=Filter.NumericFilter.Operation[NUM_OP[op]],
-            value=numeric_value(node["value"]),
+            value=numeric_value(filter_value(node["value"], "metric filter value")),
         ),
     ))
 
@@ -176,6 +210,65 @@ def _filter_group(node, key, kind):
     return [build_filter_expression(n, kind) for n in children]
 
 
+COMBINATOR_KEYS = ("and", "or", "not")
+
+
+def reject_stray_leaf_keys(node, leaf_keys, where, fix_hint=None,
+                           combinator_is_dropped=False):
+    """Reject a node that mixes and/or/not with a key that would be dropped.
+
+    Only one of the two can take effect, and the other vanishes with no error —
+    silently discarding half of what was asked for, so the request reads as
+    "filter applied" when only part of it was, producing a plausible-looking
+    wrong number.
+
+    This has surfaced in four separate positions (two filter builders, funnel
+    step level, and cross-kind leaf keys), so it lives here as one shared check
+    rather than being re-enumerated per call site — a new builder should call
+    this instead of hand-rolling the guard and risking a fifth gap.
+
+    leaf_keys: every key that would be ignored, NOT just the one matching this
+    node's kind — a cross-wired key (a "field" inside a metric_filter) is
+    dropped exactly as silently as a matching one.
+
+    combinator_is_dropped: which side actually loses. The two call sites are
+    opposites, and saying the wrong one would send the reader after the wrong
+    key. In the filter builders, and/or/not is checked first and wins, so the
+    leaf key is dropped (the default). At the funnel step level it inverts:
+    the mode key (event_name/field/filter_expression) is what _step reads, and
+    the step's own and/or/not is what nothing ever reads.
+    """
+    if not isinstance(node, dict):
+        return
+    combinators = [k for k in COMBINATOR_KEYS if k in node]
+    if not combinators:
+        return
+    stray = [k for k in leaf_keys if k in node]
+    if not stray:
+        return
+    dropped, kept = (combinators, stray) if combinator_is_dropped else (stray, combinators)
+    # "not" takes a single object, and/or take a list — emitting the list form
+    # for "not" hands the reader a spec that fails when they follow it (caught
+    # in review).
+    first = combinators[0]
+    if fix_hint:
+        fix = fix_hint
+    elif first == "not":
+        fix = (
+            f'Move it inside {first!r} instead: {{"not": {{"{stray[0]}": ...}}}} '
+            "(not takes a single condition, not a list)."
+        )
+    else:
+        fix = (
+            f"Move it inside the {first!r} list instead: "
+            f'{{"{first}": [{{"{stray[0]}": ...}}, ...]}}'
+        )
+    raise ValueError(
+        f"{where} mixes {combinators} with {stray}, but {dropped} is silently ignored "
+        f"— only {kept} takes effect. {fix}"
+    )
+
+
 def build_filter_expression(node, kind):
     """Recursively convert a dict node into a FilterExpression. kind: 'dimension'|'metric'."""
     from google.analytics.data_v1beta.types import FilterExpression, FilterExpressionList
@@ -189,6 +282,11 @@ def build_filter_expression(node, kind):
             'Example: {"field": "eventName", "value": "purchase"} '
             'or {"metric": "eventCount", "op": ">", "value": 10}'
         )
+    # Both leaf keys, not just this kind's: a cross-wired key (a "field" in a
+    # metric_filter) next to a combinator is dropped just as silently, and the
+    # cross-wiring mistake is one people demonstrably make — see the
+    # kind-mismatch branches at the end of this function.
+    reject_stray_leaf_keys(node, ("field", "metric"), "Filter condition")
     if "and" in node:
         return FilterExpression(and_group=FilterExpressionList(
             expressions=_filter_group(node, "and", kind)))
@@ -201,10 +299,143 @@ def build_filter_expression(node, kind):
         return _dimension_leaf(node)
     if kind == "metric" and "metric" in node:
         return _metric_leaf(node)
-    raise ValueError(f"Unknown filter shape: {node!r}")
+    # The two shapes are easy to cross-wire (dimension_filter uses "field",
+    # metric_filter uses "metric"+"op"), and this is the one place that
+    # mistake reaches — it used to fall through to a bare repr with no fix.
+    # Name the mismatch instead of leaving Claude to reverse-engineer it from
+    # what it already wrote (see "friendly error messages" tests below).
+    if kind == "metric" and "field" in node:
+        raise ValueError(
+            f"Unknown filter shape: {node!r}. This is a metric_filter, so use "
+            '{"metric": "...", "op": ">", "value": ...} — "field" belongs to '
+            "dimension_filter, not metric_filter."
+        )
+    if kind == "dimension" and "metric" in node:
+        raise ValueError(
+            f"Unknown filter shape: {node!r}. This is a dimension_filter, so "
+            'use {"field": "...", "value": "..."} — "metric"/"op" belong to '
+            "metric_filter, not dimension_filter."
+        )
+    raise ValueError(
+        f"Unknown filter shape: {node!r}. "
+        'Example: {"field": "eventName", "value": "purchase"} '
+        'or {"metric": "eventCount", "op": ">", "value": 10}'
+    )
 
 
 # ---- ordering ---------------------------------------------------------------
+
+def require_string_list(value, where, allow_objects=False):
+    """Reject a bare string where a list of names is expected.
+
+    A Python string is iterable, so `[Dimension(name=d) for d in "eventName"]`
+    silently builds NINE dimensions named 'e','v','e','n','t','N','a','m','e'
+    instead of failing. GA4 then answers about a field the caller never wrote —
+    observed: `metrics: "eventCount"` came back as
+    "400 Did you mean date? Field e is not a valid dimension", which is close
+    to undebuggable from the message alone.
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        raise ValueError(
+            f"{where} must be an array of names, not a single string: {value!r}. "
+            f'Wrap it in an array — ["{value}"]. (A bare string is read '
+            "character-by-character, which silently produces one entry per letter.)"
+        )
+    if not isinstance(value, (list, tuple)):
+        raise ValueError(f"{where} must be an array of names: {value!r}")
+    items = list(value)
+    if allow_objects:
+        # ga4_query's metrics also accepts {"name", "expression"} objects, and
+        # its own _metric() gives a clear message for anything else.
+        return items
+    # Everywhere else only names are valid, and a non-string element used to
+    # reach the protobuf constructor and leak a raw
+    # "AttributeError: 'ProtoType' object has no attribute 'DESCRIPTOR'" —
+    # meaningless to a marketer, and a hintless error besides.
+    bad = [v for v in items if not isinstance(v, str)]
+    if bad:
+        raise ValueError(
+            f"{where} must contain only names (strings): {bad!r}. "
+            'Write them as plain strings — ["eventCount", "totalUsers"].'
+        )
+    return items
+
+
+def as_bool(value, where, default=False):
+    """Read a boolean option, rejecting the truthy-string trap.
+
+    `bool("false")` is True in Python, so a quoted "false" flips the option to
+    its opposite with no error. That INVERTS results rather than degrading
+    them: order_bys' `desc: "false"` sorts descending (confirmed live: returned
+    the top sellers when the caller asked for the bottom), and funnel's
+    `is_open_funnel: "false"` silently opens the funnel. JSON has real
+    booleans, so a string here is always a mistake worth naming.
+    """
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    raise ValueError(
+        f"{where} must be true or false (a JSON boolean), not {value!r}. "
+        'Note that the string "false" is not the boolean false — it reads as '
+        "true and would silently give you the opposite of what you asked for."
+    )
+
+
+DATE_RANGE_KEYS = {"start_date", "end_date", "name"}
+
+
+def build_date_ranges(ranges, alpha=False):
+    """Build DateRange entries, validating each one's shape first.
+
+    All three period-taking scripts (query, pivot, funnel) built these inline
+    and identically, so a missing/typo'd key surfaced as a raw
+    `KeyError: 'end_date'` — which reaches the marketer as
+    `{"error": "'end_date'"}`, a quoted key name explaining nothing, plus the
+    generic "check your auth" hint that actively points the wrong way. An
+    unknown key was ignored outright.
+
+    alpha: runFunnelReport is v1alpha and its DateRange is a DISTINCT type from
+    v1beta's — passing the wrong one fails with "expected <class 'DateRange'>
+    got <class '...v1beta...DateRange'>", so the caller must say which API it
+    is building for. (Caught by the funnel tests when this was first shared.)
+    """
+    if alpha:
+        from google.analytics.data_v1alpha.types import DateRange
+    else:
+        from google.analytics.data_v1beta.types import DateRange
+
+    if not isinstance(ranges, list):
+        raise ValueError(
+            f"date_ranges must be an array: {ranges!r}. "
+            'Wrap it in an array even for a single period — '
+            '[{"start_date": "28daysAgo", "end_date": "today"}]'
+        )
+    out = []
+    for r in ranges:
+        if not isinstance(r, dict):
+            raise ValueError(
+                f"date_ranges item must be an object: {r!r}. "
+                'Example: {"start_date": "28daysAgo", "end_date": "today"}'
+            )
+        check_spec_keys(r, DATE_RANGE_KEYS, script="date_ranges item")
+        missing = [k for k in ("start_date", "end_date") if k not in r]
+        if missing:
+            raise ValueError(
+                f"date_ranges item is missing {', '.join(missing)}: {r!r}. "
+                'Both are required — {"start_date": "28daysAgo", "end_date": "today"}'
+            )
+        kw = {"start_date": r["start_date"], "end_date": r["end_date"]}
+        if r.get("name"):
+            kw["name"] = r["name"]
+        out.append(DateRange(**kw))
+    return out
+
+
+ORDER_BY_KEYS = {"metric", "dimension", "desc"}
+
 
 def build_order_bys(specs):
     if not specs:
@@ -225,7 +456,16 @@ def build_order_bys(specs):
                 f"order_bys item must be an object: {o!r}. "
                 'Example: {"metric": "eventCount", "desc": true}'
             )
-        desc = bool(o.get("desc", False))
+        # An unknown key here silently INVERTS the ranking rather than merely
+        # dropping a detail: "desc" defaults to False, so {"metric": "...",
+        # "descending": true} (the camelCase spelling the official GA4 REST
+        # docs use) sorts ASCENDING with no error. Confirmed live: a "top 3
+        # items by revenue" query returned the three WORST sellers (37.8 vs
+        # the real top of 2269) and read as a perfectly normal result. The
+        # top-level spec has had check_spec_keys guarding exactly this class
+        # of mistake for a while; nested objects like this one never got it.
+        check_spec_keys(o, ORDER_BY_KEYS, script="order_bys item")
+        desc = as_bool(o.get("desc"), "order_bys item's desc")
         if "metric" in o:
             out.append(OrderBy(metric=OrderBy.MetricOrderBy(metric_name=o["metric"]), desc=desc))
         elif "dimension" in o:
@@ -263,6 +503,17 @@ def _shape_rows(rows, dim_headers, met_headers):
 # needed, query again separately with no dimensions.
 NON_ADDITIVE_METRICS = {
     "sessions", "engagedSessions", "dauPerMau", "dauPerWau", "wauPerMau",
+    # totalPurchasers is a deduplicated unique-purchaser count, same category
+    # as activeUsers/totalUsers, but the name doesn't end in "Users" so the
+    # suffix check below never caught it. Confirmed live on a production
+    # property (30-day window): summed across a date split, 176 vs a true total of 169
+    # (+4%); across deviceCategory, 171 vs 169 — a purchaser active on
+    # multiple days/devices counted once per row, same failure mode as the
+    # activeUsers example above. firstTimePurchasers was checked too and is
+    # NOT included here: summed across the same date split it matched the
+    # true total exactly (138 == 138) — a first purchase happens in exactly
+    # one row, so it's genuinely safe to sum. Don't add it without re-checking.
+    "totalPurchasers",
 }
 # Ones detected by name (this also catches custom metrics and cohort metrics):
 # - Any metric ending in "Users" is a deduplicated user count in GA4
@@ -346,6 +597,29 @@ def shape_report_response(resp):
         out["total_row_count"] = total
         out["truncated"] = True
     _add_non_additive_note(out, dim_headers, met_headers)
+    # A no-dimension metrics-only query over a period/filter with zero
+    # matching data comes back with headers AND rows both empty — GA4 omits
+    # the usual single "totals" row entirely rather than returning one row
+    # with a 0 value. Confirmed live on a production property: both a real
+    # metric with a pre-launch date range (itemRevenue, 2020-01-01) and a
+    # metric the property has simply never recorded (refundAmount) produced
+    # this identical empty shape. Mutually exclusive with the non-additive
+    # note above (that one requires dim_headers to be non-empty), so there's
+    # no collision. Without this, the bare {"metric_headers": [], "rows": []}
+    # reads exactly like something broke, when it usually just means "zero"
+    # — a real risk of Claude telling the marketer "couldn't retrieve this"
+    # instead of "zero for this period."
+    if not dim_headers and not met_headers and not rows:
+        # Phrased without asserting the request had no dimensions: this
+        # function only ever sees the response, never the spec, so it cannot
+        # actually know that. Observed for the metrics-only shape, but state
+        # only what's true unconditionally and point at request.spec for the
+        # rest.
+        out["note"] = (
+            "GA4 returned no headers or rows at all. This usually means zero matching data "
+            "rather than a broken request — GA4 omits the totals row entirely instead of "
+            "returning one with value 0. Check request.spec (below) for what was actually asked."
+        )
     return out
 
 

@@ -8,6 +8,7 @@ import sys
 from datetime import datetime, timezone
 
 import param_naming
+import taxonomy_schema
 from ga4_common import (
     collected_events_path,
     custom_definitions_path,
@@ -20,6 +21,15 @@ from ga4_common import (
 # typos/renames (cosulting <-> consulting), tight enough that unrelated
 # events don't get paired up.
 NEAR_MISS_CUTOFF = 0.85
+
+# GA4 automatically collected + enhanced measurement events (web and app
+# stream). taxonomy_schema.AUTO_COLLECTED_EVENTS is the single source of
+# truth (also used by taxonomy_draft.py) — see its docstring/comment there.
+#
+# Why this matters: without the split, a real property showed 15 undefined
+# events of which 12 were these. The 3 that actually needed documenting
+# (add_shipping_info, page_loaded, private_form_submit_click) were buried.
+AUTO_COLLECTED_EVENTS = frozenset(taxonomy_schema.AUTO_COLLECTED_EVENTS)
 
 
 def find_near_misses(not_seen, undefined):
@@ -44,7 +54,12 @@ def diff_events(defined_names, collected_names):
     defined = set(defined_names)
     collected = set(collected_names)
     not_seen = sorted(defined - collected)
-    undefined = sorted(collected - defined)
+    undefined_all = collected - defined
+    # Auto-collected events are expected to be absent from a taxonomy, so
+    # leaving them in the main bucket drowns the events that genuinely need
+    # documenting. They are reported separately rather than dropped.
+    undefined = sorted(n for n in undefined_all if n not in AUTO_COLLECTED_EVENTS)
+    auto = sorted(n for n in undefined_all if n in AUTO_COLLECTED_EVENTS)
     out = {
         "defined_and_collected": sorted(defined & collected),
         # Mind the name: this means "wasn't seen within this query window (days)",
@@ -55,7 +70,11 @@ def diff_events(defined_names, collected_names):
         # people off to investigate code that was working perfectly.
         "defined_not_seen_recently": not_seen,
         "collected_but_undefined": undefined,
+        "auto_collected_undocumented": auto,
     }
+    # Near-miss pairing runs only against the real signal. An auto-collected
+    # name like `form_submit` would otherwise get paired with a taxonomy entry
+    # `form_submitted` and be reported as a typo that isn't one.
     near = find_near_misses(not_seen, undefined)
     if near:
         out["near_misses"] = near
@@ -122,17 +141,52 @@ def _defined_parameters(taxonomy):
     appearing in multiple events is only classified once. Common parameters that
     don't belong to any specific event are counted as "defined" the same way.
     Doesn't crash on a corrupt taxonomy (same degrade policy as _event_names).
+
+    A parameter's scope is unstated (None) when the sheet gave no `items.`
+    prefix and no scope column value for that occurrence. A name's first
+    occurrence in the source order may be an unstated one while a later
+    occurrence states a real scope (e.g. `quantity` written bare in
+    `add_to_cart` but as `items.quantity` in `view_cart`) -- keeping "whichever
+    came first" as GA4's own classify-once rule would then keep the unstated
+    None and silently discard every later stated scope. So: a stated scope
+    always beats an unstated one for the same name, regardless of arrival
+    order; among occurrences that both state a scope, the first one still
+    wins. The position of each name in the returned list still reflects where
+    it was first seen, not where its winning scope value came from.
     """
-    seen, out = set(), []
+    first_index = {}
+    out = []
 
     def _collect(params):
         for p in params if isinstance(params, list) else []:
             if not isinstance(p, dict):
                 continue
             name = p.get("name")
-            if name and name not in seen:
-                seen.add(name)
-                out.append((name, p.get("scope") or "event"))
+            if not name:
+                continue
+            # A missing key means an old taxonomy.json from before scopes
+            # existed -> keep the previous behavior ('event'). An explicit
+            # null means the parser looked and could not tell, so it is
+            # passed through for registry-based resolution.
+            scope = p["scope"] if "scope" in p else "event"
+            if name not in first_index:
+                first_index[name] = len(out)
+                out.append((name, scope))
+            else:
+                idx = first_index[name]
+                existing_scope = out[idx][1]
+                if existing_scope is None and scope is not None:
+                    out[idx] = (name, scope)
+                # else: existing_scope is already stated (or this new
+                # occurrence is also unstated), so it keeps its value. Two
+                # occurrences that BOTH state a scope but disagree (e.g.
+                # "item" in one event, "event" in another) is a genuine
+                # taxonomy contradiction -- GA4 custom definitions are
+                # property-wide, so only one can be right. This function does
+                # not detect or report that case; it silently keeps whichever
+                # stated value arrived first, same as it always has for
+                # same-scope duplicates. Flagging real disagreements would
+                # need a separate reporting channel, not a dedup-site fix.
 
     events = taxonomy.get("events")
     for ev in events if isinstance(events, list) else []:
@@ -160,22 +214,129 @@ def _defined_user_properties(taxonomy):
     return out
 
 
-def _classify_section(pairs, registry, scope_filter):
+def parse_scope_vocabulary():
+    """The scope words parse_taxonomy accepts, for quoting back in a hint.
+
+    Imported lazily: taxonomy_diff is a stdlib-only script and parse_taxonomy
+    pulls in openpyxl paths at import time in some environments, so this stays
+    inside the function (interpreter rule in CLAUDE.md).
+    """
+    try:
+        from parse_taxonomy import SCOPE_VOCABULARY
+        return SCOPE_VOCABULARY
+    except Exception:
+        # Never let a hint be the reason the whole diff fails.
+        return ["event", "item", "user"]
+
+
+def _unrecognized_scope_values(taxonomy):
+    """{parameter name: the scope text the parser could not read}.
+
+    parse_taxonomy records scope_source "unrecognized" plus scope_raw when the
+    author filled in the scope column with a word outside the vocabulary. Kept
+    as a side lookup rather than widening _defined_parameters' (name, scope)
+    tuples, whose dedup rules and tests are built around that exact shape.
+
+    Without this, the ambiguous hint below told the author to "add a scope
+    column" when they already had one and had filled it in — advice that
+    cannot work, re-emitted on every comparison run.
+    """
+    out = {}
+    if not isinstance(taxonomy, dict):
+        return out
+    events = taxonomy.get("events")
+    commons = taxonomy.get("common_parameters")
+    groups = (events if isinstance(events, list) else []) + [
+        {"parameters": commons if isinstance(commons, list) else []}
+    ]
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        # Same degrade policy as _defined_parameters: a corrupt container must
+        # not crash the whole comparison (pinned by the corrupt-taxonomy tests).
+        params = group.get("parameters")
+        if not isinstance(params, list):
+            continue
+        for p in params:
+            if not isinstance(p, dict):
+                continue
+            if p.get("scope_source") == "unrecognized" and p.get("name"):
+                out.setdefault(p["name"], p.get("scope_raw", ""))
+    return out
+
+
+def _classify_section(pairs, registry, scope_filter, unrecognized=None):
     """Classifies (name, scope) pairs and also reports registered-but-undefined ones."""
-    items = [param_naming.classify_parameter(n, s, registry) for n, s in pairs]
+    items = []
+    for name, declared in pairs:
+        scope, ambiguous = param_naming.resolve_scope(name, declared, registry)
+        info = param_naming.classify_parameter(name, scope, registry)
+        info["ambiguous"] = ambiguous
+        if ambiguous:
+            raw = (unrecognized or {}).get(name)
+            if raw:
+                # They DID state a scope — it just wasn't readable. Telling
+                # them to add a scope column here would be advice they have
+                # already followed.
+                hint = (
+                    f"The scope column for this parameter reads {raw!r}, which this parser "
+                    "does not recognize, so the scope was treated as unstated (event scope). "
+                    f"Change it to one of: {', '.join(parse_scope_vocabulary())} — or prefix "
+                    "the parameter name with `items.` for item scope — and re-parse."
+                )
+            else:
+                hint = (
+                    "The taxonomy does not state this parameter's scope and it is not "
+                    "registered, so it was treated as event scope. If it is sent inside "
+                    "the ecommerce items array, add an `items.` prefix or a scope column "
+                    "to the taxonomy."
+                )
+            if info["classification"] != "standard_equivalent":
+                # standard_equivalent parameters never need registration
+                # regardless of scope, so this clause would tell the marketer
+                # to both "no registration needed" (classification) and
+                # "confirm scope before requesting registration" (hint) at
+                # once. The scope-clarification advice above is still valid
+                # either way.
+                hint += " Confirm the scope before requesting registration."
+            info["hint"] = hint
+        items.append(info)
+
     counts = {"defined_and_registered": 0, "defined_not_registered": 0,
               "standard_equivalent": 0}
     for it in items:
         counts[it["classification"]] += 1
 
     defined_names = {n for n, _ in pairs}
-    by_param = (registry or {}).get("by_parameter") or {}
-    registered_not_defined = [
-        param_naming.describe_parameter(name, scope_filter, registry)
-        for name, entries in by_param.items()
-        if name not in defined_names
-        and any(e.get("scope") == scope_filter for e in entries)
-    ]
+    # Same defensive read as param_naming.registry_entries: a corrupt
+    # by_parameter (a string, say) reached .items() and crashed with a raw
+    # AttributeError. Not a hypothetical shape — this is the third read
+    # site of the same file, and the other two were hardened together.
+    by_param = registry.get("by_parameter") if isinstance(registry, dict) else None
+    if not isinstance(by_param, dict):
+        by_param = {}
+    # `parameters` covers both event- and item-scoped custom definitions: an
+    # item-scoped registration missing from the taxonomy is just as much a
+    # documentation gap as an event-scoped one.
+    # A name registered under both event and item scope at once surfaces only
+    # its event entry below (the loop breaks on the first match in this
+    # ("event", "item") order). That is intentional, not an oversight: it
+    # mirrors param_naming.resolve_scope's own event-wins tie-break for the
+    # same dual-registration case, so a parameter's reported scope is
+    # consistent whether it came from this list or from resolve_scope. Do not
+    # "fix" this into reporting both entries.
+    wanted = ("event", "item") if scope_filter == "event" else (scope_filter,)
+    registered_not_defined = []
+    for name, entries in by_param.items():
+        if name in defined_names:
+            continue
+        if not isinstance(entries, list):
+            continue
+        for one in wanted:
+            if any(isinstance(e, dict) and e.get("scope") == one for e in entries):
+                registered_not_defined.append(
+                    param_naming.describe_parameter(name, one, registry))
+                break
     registered_not_defined.sort(key=lambda x: x["parameter"])
     return {
         "available": True,
@@ -242,7 +403,8 @@ def build_report():
     else:
         try:
             parameters = _classify_section(
-                _defined_parameters(taxonomy), registry, "event")
+                _defined_parameters(taxonomy), registry, "event",
+                _unrecognized_scope_values(taxonomy))
             user_properties = _classify_section(
                 _defined_user_properties(taxonomy), registry, "user")
         except ValueError as e:
@@ -258,11 +420,13 @@ def build_report():
         "days": days,
         "defined_not_seen_recently": d["defined_not_seen_recently"],
         "collected_but_undefined": d["collected_but_undefined"],
+        "auto_collected_undocumented": d["auto_collected_undocumented"],
         "defined_and_collected": d["defined_and_collected"],
         "counts": {
             "defined_and_collected": len(d["defined_and_collected"]),
             "defined_not_seen_recently": len(d["defined_not_seen_recently"]),
             "collected_but_undefined": len(d["collected_but_undefined"]),
+            "auto_collected_undocumented": len(d["auto_collected_undocumented"]),
         },
         "parameters": parameters,
         "user_properties": user_properties,
