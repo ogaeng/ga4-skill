@@ -4,7 +4,7 @@ Accepts an extended JSON spec (stdin or --input):
 {
   "dimensions": ["eventName", "date"],
   "metrics": ["eventCount", "totalUsers"],
-  "date_ranges": [{"start_date": "7daysAgo", "end_date": "today"}],
+  "date_ranges": [{"start_date": "7daysAgo", "end_date": "yesterday"}],
   "dimension_filter": { ... },   // single/compound (and/or/not), match_type, in_list
   "metric_filter": { ... },      // numeric (op/between), and/or/not
   "order_bys": [ ... ],          // sorting / Top-N
@@ -14,6 +14,7 @@ Filtering, ordering, and response shaping live in the shared ga4_reporting modul
 """
 from ga4_common import get_data_client
 from ga4_reporting import (
+    DEFAULT_RANGE,
     build_date_ranges,
     require_string_list,
     build_filter_expression,
@@ -22,8 +23,6 @@ from ga4_reporting import (
     run_cli,
     shape_report_response,
 )
-
-DEFAULT_RANGE = {"start_date": "7daysAgo", "end_date": "today"}
 
 
 # ---- request assembly ------------------------------------------------------

@@ -238,7 +238,7 @@ def build_journey() -> dict:
     d = ga4_dir()
     token = _read_json(d / "token.json") or {}
     cfg = _read_json(d / "config.json") or {}
-    venv_python = d / "venv" / "bin" / "python"
+    venv_python = _venv_dir() / "bin" / "python"
     journey = {
         "ok": True,
         "ga4_dir": str(d),

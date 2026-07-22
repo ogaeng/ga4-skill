@@ -9,7 +9,7 @@ import re
 import sys
 from datetime import datetime, timezone
 
-from ga4_common import save_config
+from ga4_common import save_config, sibling_script
 
 # A GA4 property ID is digits only (e.g. 123456789). Things marketers commonly
 # confuse it with:
@@ -19,13 +19,24 @@ from ga4_common import save_config
 # Saving it as-is surfaces as a confusing API error much later, at analysis
 # time, making the root cause hard to find.
 NUMERIC_ID = re.compile(r"\d+")
+MIN_PROPERTY_ID_DIGITS = 6
 
 # Keeps the hint from being empty even if a ValueError that skipped _with_hint
 # slips through.
-FALLBACK_HINT = (
-    "Check the list of accessible properties with ga4_admin.py list-properties, "
-    "then try again."
+# The path is derived, not spelled out: CLAUDE.md's path-portability rule exists
+# because these skills are installed outside .claude/skills too. These two
+# sentences were each written out three to five times across the hints below,
+# which meant a wording fix had to find every copy — and the tests only assert
+# `"list-properties" in hint`, so missing one would not have failed anything.
+_LIST_PROPERTIES = (
+    "Get the list of accessible properties with "
+    f"{sibling_script('ga-auth', 'ga4_admin.py')} list-properties and choose from there."
 )
+_URL_TIP = (
+    "If you are looking at the GA4 web UI, the ID is also in its URL, right after "
+    "the /p (…/analytics/web/#/p123456789/…) — you can paste that whole URL here."
+)
+FALLBACK_HINT = f"{_LIST_PROPERTIES} Then try again."
 PROPERTIES_PREFIX = "properties/"
 
 # The GA4 web UI puts the property ID straight into its own URL as `p<digits>`
@@ -34,7 +45,13 @@ PROPERTIES_PREFIX = "properties/"
 # number is right there in what they pasted, so rejecting it with a generic
 # "must be numeric" is a failure to read available input, not a real
 # ambiguity. Matches the bare `p123456789` form too.
-GA4_URL_PROPERTY = re.compile(r"(?:^|[/#])p(\d+)(?:[/?#]|$)")
+# The `w\d+` alternative is not an edge case — it is the form GA4 actually
+# produces. Navigating through the account/workspace picker yields
+# `#/a1234567w7654321p123456789/reports/…`, where the `p` is preceded by a digit,
+# so requiring `/` or `#` in front of it matched only the shorter
+# `#/p123456789/…` variant. Reading a pasted URL is the entire point of this
+# pattern, and it worked on one of the two URLs a marketer can be looking at.
+GA4_URL_PROPERTY = re.compile(r"(?:^|[/#]|w\d+)p(\d+)(?:[/?#]|$)")
 
 # A value copied out of a spreadsheet cell formatted as a number
 # ("123,456,789"). Matched as a WHOLE grouped number rather than by stripping
@@ -75,6 +92,17 @@ def normalize_property_id(raw):
     """Validates a property ID and returns it as a digit string. Raises ValueError if unrecognized."""
     value = str(raw).strip()
     if NUMERIC_ID.fullmatch(value):
+        # A lower bound, because the whole point of validating here is to turn a
+        # late "400 Invalid property ID" at analysis time into an immediate,
+        # readable message. `\d+` alone accepted "0" and "1" — what a truncated
+        # paste or a row number from the property list looks like. Six is well
+        # under the 9-10 digits real IDs use, so a shorter future ID would still
+        # pass; this only catches values that cannot be a property ID at all.
+        if len(value) < MIN_PROPERTY_ID_DIGITS:
+            raise _with_hint(
+                f"{value!r} is too short to be a GA4 property ID (they run 9-10 digits).",
+                f"{_LIST_PROPERTIES} {_URL_TIP}",
+            )
         return value
     if value.startswith(PROPERTIES_PREFIX):
         rest = value[len(PROPERTIES_PREFIX):]
@@ -94,29 +122,47 @@ def normalize_property_id(raw):
     if value.upper().startswith("G-"):
         raise _with_hint(
             f"{value!r} is a measurement ID (for web streams) — analysis needs a numeric property ID.",
-            "Get the list of accessible properties with ga4_admin.py list-properties "
-            "and choose from there. You can also check under GA4 Admin -> Property "
-            "Settings.",
+            f"{_LIST_PROPERTIES} You can also check under GA4 Admin -> Property Settings.",
         )
     upper = value.upper()
     for prefix, description in OTHER_ID_FORMS:
         if upper.startswith(prefix):
             raise _with_hint(
                 f"{value!r} is {description} — analysis needs a GA4 numeric property ID.",
-                "Get the list of accessible properties with ga4_admin.py list-properties "
-                "and choose from there. You can also check under GA4 Admin -> Property "
-                "Settings.",
+                f"{_LIST_PROPERTIES} You can also check under GA4 Admin -> Property Settings.",
             )
     raise _with_hint(
         f"A property ID must be numeric (e.g. 123456789): {value!r}",
-        "Check the list of accessible properties with ga4_admin.py list-properties. "
-        "If you are looking at the GA4 web UI, the ID is also in its URL, right after "
-        "the /p (…/analytics/web/#/p123456789/…) — you can paste that whole URL here.",
+        f"{_LIST_PROPERTIES} {_URL_TIP}",
     )
 
 
+def parse_retention_months(raw):
+    """Retention months as an int, or None when it was not supplied.
+
+    An empty string means "get-property did not report it", which is the same as
+    not passing the flag — stored as None so it reads as "not known". Anything
+    else that is not a number raises with a hint rather than letting argparse
+    print a usage dump.
+    """
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    try:
+        return int(str(raw).strip())
+    except ValueError:
+        raise _with_hint(
+            f"--retention-months must be a number of months: {raw!r}",
+            "Read it from "
+            f"{sibling_script('ga-auth', 'ga4_admin.py')} get-property "
+            "(event_data_retention_months). If that command did not report it, "
+            "leave the flag out entirely — the value is then stored as \"not "
+            "known\", which is correct.",
+        )
+
+
 def save_property(property_id, name=None, account=None,
-                  currency_code=None, time_zone=None) -> dict:
+                  currency_code=None, time_zone=None,
+                  event_data_retention_months=None) -> dict:
     """Persists the property selection, including its currency and timezone.
 
     currency_code and time_zone come from ga4_admin.py get-property (this script
@@ -135,8 +181,19 @@ def save_property(property_id, name=None, account=None,
         "property_id": normalize_property_id(property_id),
         "property_name": name,
         "account": account,
-        "currency_code": currency_code,
-        "time_zone": time_zone,
+        # `or None` is the contract, not tidiness. get-property omits these keys
+        # when the Admin lookup fails, so the caller is told to drop the flag —
+        # but passing an empty string instead is the natural slip, and an empty
+        # currency_code is worse than a missing one: it is a value, so a reader
+        # takes it as "this property reports in no currency" rather than "not
+        # known". Normalising here means the promise holds regardless of how the
+        # caller behaves.
+        "currency_code": currency_code or None,
+        "time_zone": time_zone or None,
+        # Only a funnel is limited by this, but a funnel is where its absence
+        # hurts: beyond retention runFunnelReport returns zero rows with no
+        # error, while runReport over the same period answers normally.
+        "event_data_retention_months": event_data_retention_months,
         "saved_at": datetime.now(timezone.utc).isoformat(),
     }
     save_config(cfg)
@@ -154,11 +211,20 @@ def main(argv=None):
     # why they are worth a second call at selection time.
     sp.add_argument("--currency", help="Reporting currency, e.g. USD")
     sp.add_argument("--time-zone", dest="time_zone", help="Property timezone, e.g. Asia/Seoul")
+    # Deliberately not type=int. argparse rejects a bad value by printing a
+    # usage dump to stderr and exiting 2 — no JSON at all, which is the one
+    # output shape this project promises never to produce. And the bad value is
+    # easy to reach: SKILL.md shows this flag in the command, while get-property
+    # omits the key whenever the retention lookup fails, so the obvious slip is
+    # passing an empty string. Parsed below into the usual {"ok": false, hint}.
+    sp.add_argument("--retention-months", dest="retention_months",
+                    help="Event data retention in months (2/14/26/38/50)")
     args = ap.parse_args(argv)
     if args.cmd == "save-property":
         try:
             cfg = save_property(args.property_id, args.name, args.account,
-                                args.currency, args.time_zone)
+                                args.currency, args.time_zone,
+                                parse_retention_months(args.retention_months))
         except ValueError as e:
             # Always a single clean JSON blob for the marketer — never show a
             # stack trace. hint must never be an empty string. An empty hint

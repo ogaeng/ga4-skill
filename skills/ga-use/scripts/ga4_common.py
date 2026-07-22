@@ -95,6 +95,15 @@ def sibling_script(skill: str, script: str) -> str:
         return str(p)
 
 
+def sibling_reference(skill: str, doc: str) -> str:
+    """Displayable path of a (sibling) skill's reference doc. See sibling_script."""
+    p = _skills_root() / skill / "references" / doc
+    try:
+        return str(p.relative_to(Path.cwd()))
+    except ValueError:
+        return str(p)
+
+
 RELOGIN_HINT = (
     "Your token may be expired or missing a required scope. Log in again:\n"
     f"  .ga4/venv/bin/python {sibling_script('ga-auth', 'ga4_login.py')}\n"
@@ -151,13 +160,18 @@ INVALID_FIELD_HINT = (
 # ga4_query.py but are rejected by ga4_realtime.py) — pointing a realtime
 # error at get-metadata would show the failing field as "valid" and send
 # the marketer (or Claude) in circles instead of at the real fix.
+# Paths derived from __file__ like every other hint in this file. The three
+# script/doc names here were the last plain strings left, and a hardcoded path
+# breaks wherever the skills are installed outside .claude/skills.
 REALTIME_INVALID_FIELD_HINT = (
-    "Realtime reports (ga4_realtime.py) support only a small, fixed set of dimensions/metrics —\n"
+    f"Realtime reports ({sibling_script('ga-use', 'ga4_realtime.py')}) support only a small,\n"
+    "fixed set of dimensions/metrics —\n"
     "much smaller than regular reports, and event-scoped custom metrics/dimensions are not\n"
     "supported at all. get-metadata reflects the regular Data API's full list, so it will show\n"
     "this field as valid even though realtime rejects it. Check the 'Valid realtime\n"
-    "dimensions/metrics' list in references/analysis-guide.md instead, or switch to\n"
-    "ga4_query.py if you don't need live (last-30-minutes) data."
+    f"dimensions/metrics' list in {sibling_reference('ga-use', 'analysis-guide.md')} instead,\n"
+    f"or switch to {sibling_script('ga-use', 'ga4_query.py')} if you don't need live\n"
+    "(last-30-minutes) data."
 )
 
 COHORT_MISUSE_HINT = (

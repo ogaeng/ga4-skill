@@ -112,7 +112,10 @@ AUTO_COLLECTED_EVENTS = {
     # App streams: AdMob / Mobile Ads SDK
     "ad_click": "When a user clicks an ad",
     "ad_exposure": "When an ad from the Mobile Ads SDK appears on screen",
-    "ad_impression": "When a user sees an ad impression",
+    # Also a GA4 *recommended* event: auto-collected from the Mobile Ads SDK on
+    # app streams, but sent by hand on web. The draft cannot tell which stream a
+    # name came from, so the description says both rather than picking one.
+    "ad_impression": "When a user sees an ad impression (auto-collected from the Mobile Ads SDK on app streams; sent manually on web)",
     "ad_query": "When the Mobile Ads SDK makes an ad request",
     "ad_reward": "When a rewarded ad grants a reward",
     "adunit_exposure": "When an ad unit from the Mobile Ads SDK is displayed",
@@ -129,6 +132,58 @@ AUTO_COLLECTED_EVENTS = {
     "dynamic_link_app_open": "When a user reopens the app via a dynamic link",
     "dynamic_link_app_update": "When the app is updated and opened via a dynamic link",
     "dynamic_link_first_open": "When a user opens the app for the first time via a dynamic link",
+}
+
+# GA4's *recommended* events: names Google defines a meaning for, but that the
+# site or app has to send itself. Checked against the official list
+# (support.google.com/analytics/answer/9267735) on 2026-07-22.
+#
+# Distinct from AUTO_COLLECTED_EVENTS in what it is used for. That list answers
+# "the author cannot control this, so do not report it as a taxonomy gap".
+# This one answers "the author does control this, and Google already defines
+# what it means" — so a drafted taxonomy can fill the description in instead of
+# handing back a blank row for one of the best-documented events in GA4.
+# Getting `purchase` defined as something non-standard is upstream of every
+# ecommerce analysis that follows.
+#
+# Failure mode is mild in both directions, unlike AUTO_COLLECTED_EVENTS: a name
+# missing here costs a description the author writes anyway, and a wrong one is
+# edited on sight. That is why a description is offered here but no claim about
+# whether the event is instrumented.
+#
+# `ad_impression` is deliberately absent even though the official page lists it.
+# It is also in AUTO_COLLECTED_EVENTS (the Mobile Ads SDK collects it on app
+# streams) and the two tables must not both claim a name — the draft checks
+# auto-collected first, so listing it here would be dead. Its auto-collected
+# description carries the "sent manually on web" caveat instead.
+RECOMMENDED_EVENTS = {
+    # All properties
+    "earn_virtual_currency": "When a user earns virtual currency",
+    "generate_lead": "When a user submits a form or information request",
+    "join_group": "When a user joins a group",
+    "login": "When a user logs in",
+    "search": "When a user searches the site or app",
+    "select_content": "When a user selects content",
+    "share": "When a user shares content",
+    "sign_up": "When a user signs up for an account",
+    "spend_virtual_currency": "When a user spends virtual currency",
+    "tutorial_begin": "When a user begins a tutorial",
+    "tutorial_complete": "When a user completes a tutorial",
+    # Online sales / ecommerce
+    "add_payment_info": "When a user submits payment information during checkout",
+    "add_shipping_info": "When a user submits shipping information during checkout",
+    "add_to_cart": "When a user adds items to the cart",
+    "add_to_wishlist": "When a user adds items to a wishlist",
+    "begin_checkout": "When a user begins checkout",
+    "purchase": "When a user completes a purchase",
+    "refund": "When a user receives a refund",
+    "remove_from_cart": "When a user removes items from the cart",
+    "select_item": "When a user selects an item from a list",
+    "select_promotion": "When a user selects a promotion",
+    "view_cart": "When a user views their cart",
+    "view_item": "When a user views an item",
+    "view_item_list": "When a user views a list of items",
+    "view_promotion": "When a user views a promotion",
 }
 
 

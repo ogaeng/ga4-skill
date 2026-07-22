@@ -7,8 +7,11 @@ module 'looks up' that registry rather than 'guessing' names.
 
 # Parameter name -> standard dimension name. These are queryable without
 # registration, so flagging them as 'unregistered' would be a false positive.
-# Confirmed on 2026-07-20 against live property metadata: all 11 entries are real.
-# When adding an entry, always confirm it appears in the metadata first (no guessing).
+# Every entry was confirmed against live property metadata before being added —
+# never guess a name into this table. The dated blocks further down record which
+# session added which entries and what evidence each one rests on; read those
+# rather than trusting a running total here, which is the kind of number that
+# goes stale the next time someone appends a row.
 STANDARD_EQUIVALENTS = {
     "page_location": "pageLocation",
     "page_path": "pagePath",
@@ -40,7 +43,108 @@ STANDARD_EQUIVALENTS = {
     "link_id": "linkId",
     "link_text": "linkText",
     "file_extension": "fileExtension",
+    # Ecommerce event-level parameters. Added 2026-07-22 after running a real
+    # taxonomy through the parser: a purchase event's currency, transaction_id
+    # and coupon were all reported as "Not registered — cannot query", which
+    # writes off a large part of ecommerce analysis for no reason. GA4 populates
+    # each of these standard dimensions directly from the parameter, and all
+    # four returned real values when queried on the measured property.
+    #
+    # transaction_id is the sharpest case: that property had a *custom
+    # dimension* registered for it (customEvent:transaction_id) when GA4 already
+    # provides transactionId as standard. Without this entry the guide's own
+    # "prefer a standard dimension when one exists" advice can never fire.
+    #
+    # `coupon` is event-scope only, and that distinction is load-bearing: the
+    # items array also has a `coupon` field, and GA4 has NO itemCoupon dimension
+    # (checked against the property's metadata — its 18 item dimensions are
+    # exactly the ones in ITEM_STANDARD_DIMENSIONS). An item-scoped `coupon`
+    # therefore does need registering, and gets it right only because this table
+    # is consulted for event scope alone.
+    "currency": "currencyCode",
+    "transaction_id": "transactionId",
+    "coupon": "orderCoupon",
+    "shipping_tier": "shippingTier",
 }
+
+# Event-scope parameters that GA4 exposes only as an aggregate metric, never as
+# a dimension — the event-scope twin of ITEM_STANDARD_METRICS.
+#
+# `value` maps to eventValue rather than purchaseRevenue on purpose. eventValue
+# is the sum of the `value` parameter across all events, which is what the
+# parameter actually means; purchaseRevenue is what `value` happens to feed on
+# the purchase event specifically. Mapping to purchaseRevenue would be right for
+# one event and wrong for every other one that carries a value.
+#
+# Evidence differs across these three and is recorded rather than smoothed over:
+# eventValue returned real data on the measured property, while shippingAmount
+# and taxAmount came back empty there because the site never sends those
+# parameters. The dimensions exist in its metadata eitherway — an empty result
+# means "not populated here", not "not queryable".
+EVENT_STANDARD_METRICS = {
+    "value": "eventValue",
+    "shipping": "shippingAmount",
+    "tax": "taxAmount",
+}
+
+EVENT_METRIC_NOTE = ("Queryable without registration, but this is an aggregate "
+                     "metric summed over the events, not the raw per-event value.")
+
+# Names GA4 refuses to register as custom dimensions/metrics, from
+# support.google.com/analytics/answer/13316687 (checked 2026-07-23). Google's
+# wording: "Analytics will display an error message".
+#
+# This matters because "not registered" and "cannot be registered" lead to
+# opposite advice. The first says ask an administrator; the second says the
+# request will be rejected and the value will never be queryable through the
+# Data API at all. Measured on a live taxonomy, it used 15 reserved names —
+# `user_id` at event scope and `google_business_vertical` on every ecommerce
+# event — and both were being reported as registration candidates.
+#
+# Checked *after* the standard-equivalent and registered branches on purpose:
+# `currency` is on this list yet queryable as the standard currencyCode
+# dimension, so the useful answer there is "use currencyCode", not "reserved".
+RESERVED_PARAMETER_NAMES = frozenset({
+    "cid", "currency", "customer_id", "customerid", "dclid", "gclid",
+    "session_id", "sessionid", "sfmc_id", "sid", "srsltid", "uid",
+    "user_id", "userid",
+})
+RESERVED_USER_PROPERTY_NAMES = frozenset({
+    "cid", "customer_id", "customerid", "first_open_time", "session_id",
+    "sessionid", "uid", "user_id", "userid",
+})
+RESERVED_PARAMETER_PREFIXES = ("_", "firebase_", "ga_", "google_", "gtag.")
+RESERVED_USER_PROPERTY_PREFIXES = ("_", "firebase_", "ga_", "google_")
+
+
+def reserved_reason(name, scope):
+    """Why GA4 will not register this name, or None if it will."""
+    text = str(name or "").strip().lower()
+    if not text:
+        return None
+    # Item and event scope share the reserved list; only the noun differs, since
+    # calling an items-array field an "event parameter" is inaccurate to the
+    # author reading the message.
+    if scope == "user":
+        names, prefixes = RESERVED_USER_PROPERTY_NAMES, RESERVED_USER_PROPERTY_PREFIXES
+    else:
+        names, prefixes = RESERVED_PARAMETER_NAMES, RESERVED_PARAMETER_PREFIXES
+    kind = {"user": "user property name",
+            "item": "item parameter name"}.get(scope, "event parameter name")
+    if text in names:
+        return f"{name!r} is a reserved GA4 {kind}"
+    for prefix in prefixes:
+        if text.startswith(prefix):
+            return f"{name!r} starts with {prefix!r}, a reserved GA4 prefix"
+    return None
+
+
+RESERVED_NOTE_TAIL = (
+    " — GA4 rejects it as a custom definition, so this is not a registration "
+    "request to make: it cannot be queried through the Data API at all "
+    "(support.google.com/analytics/answer/13316687). The site can still send "
+    "the parameter; it just never becomes a queryable dimension."
+)
 
 # Deliberately NOT in the table above, though each has a standard dimension that
 # exists — and two of them return real data on a live property, which is exactly
@@ -234,18 +338,37 @@ def resolve_scope(name, declared_scope, registry):
     return "event", True
 
 
+# Every value classify_parameter can return, owned here so that consumers
+# tallying classifications can derive their keys instead of restating them.
+# taxonomy_diff._classify_section used to hardcode a three-key counter; when a
+# fourth value (reserved_not_registerable) was added, that counter raised
+# KeyError on any taxonomy containing a reserved name — a raw traceback where
+# the marketer should have received one JSON blob. Restating a list is the kind
+# of duplication a person is supposed to remember to update, and this repo has
+# repeatedly learned that memory is the wrong enforcement mechanism.
+CLASSIFICATIONS = (
+    "defined_and_registered",
+    "standard_equivalent",
+    "reserved_not_registerable",
+    "defined_not_registered",
+)
+
+
 def classify_parameter(name, scope, registry):
     """Classify a single parameter.
 
     -> {"parameter", "scope", "classification", "kind", "api_names",
        "standard_dimension", "standard_metric", "note", "ambiguous", "unit"}
 
-    classification is one of three values:
+    classification is one of four values:
       - defined_and_registered:  exists in the registry under the same scope
       - standard_equivalent:     unregistered but queryable as a standard
                                  dimension (or, for item metrics, as an
                                  aggregate metric)
-      - defined_not_registered:  neither of the above -> a candidate for a
+      - reserved_not_registerable: GA4 refuses this name as a custom definition,
+                                 so it is NOT a registration request to make —
+                                 it can never be queried through the Data API
+      - defined_not_registered:  none of the above -> a candidate for a
                                  registration request to the administrator
     """
     described = describe_parameter(name, scope, registry)
@@ -260,15 +383,49 @@ def classify_parameter(name, scope, registry):
                 note = ITEM_METRIC_NOTE
     elif scope == "event":
         standard = STANDARD_EQUIVALENTS.get(name)
+        if standard is None:
+            standard_metric = EVENT_STANDARD_METRICS.get(name)
+            if standard_metric:
+                note = EVENT_METRIC_NOTE
     # else: scope == "user" — STANDARD_EQUIVALENTS is an event-scope table
     # (GA4's automatic collection/enhanced measurement receives these exact
     # parameters at event scope). A user-scoped parameter that merely shares a
     # name with an entry (e.g. "method") must not be matched against it.
 
+    reserved = None
+    if not described["api_names"] and not standard and not standard_metric:
+        # Only asked when nothing else answered. A reserved name that is also a
+        # standard equivalent (currency -> currencyCode) is queryable, and
+        # "reserved" would be the less useful of the two true statements.
+        reserved = reserved_reason(name, described["scope"])
+
     if described["api_names"]:
         classification = "defined_and_registered"
+        # Registered as a custom definition even though GA4 already provides a
+        # standard field for it. Observed on a live property: transaction_id and
+        # search_term both had customEvent: dimensions registered while
+        # transactionId and searchTerm exist as standard.
+        #
+        # The classification stays "registered" — it is. But saying only that
+        # hides the cost: a custom dimension holds **no data from before it was
+        # registered**, so querying orders through customEvent:transaction_id
+        # silently drops every order that predates the registration, and the
+        # standard field would have covered the whole history. It also spends one
+        # of the property's limited custom-definition slots on something free.
+        #
+        # The guide already says to prefer a standard field when one exists; it
+        # could never fire here because nothing reported that one existed.
+        if standard or standard_metric:
+            note = (
+                f"Also available as the standard {standard or standard_metric} — "
+                "prefer it. A custom definition holds no data from before it was "
+                "registered, so the standard field covers periods this one cannot."
+            )
     elif standard or standard_metric:
         classification = "standard_equivalent"
+    elif reserved:
+        classification = "reserved_not_registerable"
+        note = reserved + RESERVED_NOTE_TAIL
     else:
         classification = "defined_not_registered"
 

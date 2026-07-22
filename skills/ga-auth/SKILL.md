@@ -114,7 +114,8 @@ Then run it (this blocks until the browser flow completes, so use a generous tim
 5. Save the selection, passing both through:
    ```bash
    python3 {SKILLS_DIR}/ga-auth/scripts/ga4_auth.py save-property <PROPERTY_ID> \
-     --name "<NAME>" --account "<ACCOUNT>" --currency "<CURRENCY_CODE>" --time-zone "<TIME_ZONE>"
+     --name "<NAME>" --account "<ACCOUNT>" --currency "<CURRENCY_CODE>" --time-zone "<TIME_ZONE>" \
+     --retention-months "<EVENT_DATA_RETENTION_MONTHS>"
    ```
    **Don't skip the lookup.** Neither value can be inferred, and both change what an answer means:
    a property measured during development runs on `Asia/Seoul` time while reporting revenue in
@@ -122,6 +123,14 @@ Then run it (this blocks until the browser flow completes, so use a generous tim
    but only for the runReport family — a realtime response has no metadata at all, so without this
    the currency is unknowable there. If step 4 fails, still save the rest; the fields are stored as
    `null`, which reads as "not known" rather than "no currency".
+   **Leave out any flag whose value step 4 did not report.** `get-property` omits a key it could
+   not read, and passing an empty string instead is not the same thing — the script normalises it,
+   but the flag you drop is the one that reads correctly as "not known".
+   `--retention-months` matters for funnels only, and matters a lot: beyond the property's data
+   retention `runFunnelReport` returns **zero rows with no error** while `runReport` over the same
+   period answers normally. Without this value ga-use cannot tell that empty funnel apart from
+   "nobody converted" — it says so explicitly rather than staying silent, so the marketer learns
+   the check did not run instead of hearing a confident zero.
 
 ### Re-login to switch accounts
 To log in again with a different account, re-run `ga4_login.py` (it uses `prompt=consent`, so the account picker appears cleanly).

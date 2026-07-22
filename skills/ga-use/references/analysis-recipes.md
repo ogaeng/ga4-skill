@@ -140,7 +140,13 @@ When combining numbers from multiple queries:
 4. **Delegate ratios to the API**: if you need division, use a metric expression
    instead of computing it by hand (e.g. `{"name": "keyEventsPerSession",
    "expression": "keyEvents/sessions"}` — `runReport` (`ga4_query.py`) only, see
-   `analysis-guide.md`).
+   `analysis-guide.md`). **Then never sum the result across rows.** A computed
+   ratio is a ratio per row, so adding them up is meaningless — measured on a
+   live property, summing a `keyEvents/sessions` rate across nine channels gave
+   0.2470 against a true overall rate of 0.0220. The response now lists any
+   dividing expression under `non_additive_metrics` (it cannot be caught by
+   name, since you chose the name). For an overall figure, run the same
+   expression again **with no dimensions**.
 5. **Joining across queries**: when combining two results, confirm they're
    aligned/matched on the same dimension key (e.g. the same `pagePath` notation).
    Also double-check that the period and filters are the same condition.

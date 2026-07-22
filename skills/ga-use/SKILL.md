@@ -49,6 +49,15 @@ Check `.ga4/` to decide where to enter:
     means query `method` with no prefix, `(metric)` means it belongs in `metrics`, and
     `Not registered — cannot query` means don't query it and tell the user it needs to be
     registered first. Guessing `customEvent:` from the name alone raises a 400.
+    **`Reserved name — cannot be registered or queried` is different: do not ask for it to be
+    registered.** GA4 refuses reserved names and prefixes (`user_id`, `session_id`, anything
+    starting with `google_`/`firebase_`/`ga_`/`_`), so the request would be rejected and the
+    value is never queryable through the Data API. Say that plainly instead of routing the
+    marketer to their administrator.
+    **`customEvent:x — prefer standard y` means use `y`.** GA4 has a standard field for
+    that parameter, and a custom definition holds no data from before it was registered —
+    so the custom one silently drops earlier periods that the standard field covers in
+    full. Only fall back to the `customEvent:` name if the standard one returns nothing.
     Older `taxonomy.md` files may still carry the Korean labels with the same meanings
     (`조회명` = Query Name, `미등록 — 조회 불가` = Not registered) — re-parsing the sheet
     with ga-taxonomy refreshes them to the English labels.
@@ -81,10 +90,15 @@ Check `.ga4/` to decide where to enter:
    `references/analysis-recipes.md`.
 3. Map the request to actual event/parameter names — using what Step 0 gathered
    (`taxonomy.md`, or the queried event list if there was none).
-4. If dimensions/metrics are uncertain, query the metadata:
+4. If dimensions/metrics are uncertain, query the metadata — **narrow it with `--search`**:
    ```bash
-   .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_metadata.py get-metadata
+   .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_metadata.py get-metadata --search item
    ```
+   A property exposes ~400 dimensions and ~120 metrics, so the unfiltered dump is roughly
+   12k tokens; a single-field lookup with `--search` is about 150. `--search` is repeatable
+   (entries matching any term are kept) and matches the API name or the UI name. `--kind
+   dimension|metric` drops the other list. A filtered response carries a `filtered` key with
+   the unfiltered totals — if that key is present, you are not looking at the whole catalogue.
 5. Build the extended JSON spec and query (format in `references/analysis-guide.md`):
    ```bash
    echo '<request JSON>' | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_query.py
@@ -137,9 +151,39 @@ The audience is **non-technical marketers**:
   the metric reads 0 because the event behind it has never been recorded on this property —
   not because nothing happened. Report it as a tracking gap ("the site never sends the
   `refund` event"), **never as a business result** ("there were no refunds"). The second one
-  ends the conversation with a false fact the marketer will act on.
+  ends the conversation with a false fact the marketer will act on. The key lists every event
+  that could fill the metric — quote the list, since a purchase on an app arrives as
+  `in_app_purchase`, not `purchase`. If the event inventory on file is stale the note hedges
+  ("may mean not tracked") and asks to refresh it; pass that hedge through rather than
+  reporting a certainty the data cannot support.
+- **An empty funnel may be data retention, not zero conversions.** Retention limits funnels
+  and explorations but **not** standard reports, so a period past it makes `ga4_funnel.py`
+  return zero rows with no error while `ga4_query.py` answers the same period normally.
+  Measured on a 14-month property: a January-2025 funnel gave nothing, `runReport` gave 783
+  `add_to_cart` and 136 `purchase`. If the response carries `beyond_retention_days`, say the
+  funnel cannot reach that far and verify the events with a query — **never report it as zero
+  conversions**, and disregard the `steps_without_data` note in that case, which would
+  otherwise confirm the wrong conclusion. **The absence of that key is not an all-clear** —
+  it is also absent when the retention setting was never recorded. An empty funnel then
+  carries a note saying the check could not run; pass that on and verify with `ga4_query.py`
+  rather than reporting a zero. Re-selecting the property with ga-auth records the setting.
+- **A funnel breakdown carries aggregate rows.** If the response lists
+  `reserved_total_row_indexes`, those rows are not categories. A `RESERVED_TOTAL` row already
+  equals the sum of the rows beside it, so adding everything up **reports double the real
+  total**; a `RESERVED_(other)` row is the collapsed long tail, which belongs in a total but
+  cannot be broken down further. Exclude them from any ranking or share-of-total you present.
+- **The last two days are still moving.** GA4 keeps processing for 24-48 hours, so a period
+  ending at `today` or `yesterday` will change. If the response carries `unsettled_ranges`,
+  **never report a recent dip as a real decline** — say the data is still settling, or end the
+  period at `2daysAgo`. "Yesterday's revenue fell 30%" is the classic version of this: the
+  marketer pauses a campaign over a number that will be higher tomorrow.
 - **Period comparison**: give `date_ranges` two periods and a `dateRange` column shows the
-  per-range comparison.
+  per-range comparison. **Make the two periods the same length and end the recent one at
+  `yesterday`, not `today`** — `7daysAgo..today` is 8 days against `14daysAgo..8daysAgo`'s 7,
+  and today is still in progress, so an "up/down X%" between them is partly just the extra
+  day. The response carries `date_range_lengths` and warns when they differ. If you also
+  break down by `date`, GA4 returns every date against every range and fills `0` outside
+  each one — those zeros are "not in this period", so never average over all returned rows.
 - **Filters**: `dimension_filter` (compound and/or/not, partial match, lists), `metric_filter`
   (numeric conditions).
 
@@ -225,7 +269,7 @@ Shorthand example:
     {"name": "Add to cart", "event_name": "add_to_cart"},
     {"name": "Purchase", "event_name": "purchase"}
   ],
-  "date_ranges": [{"start_date": "28daysAgo", "end_date": "today"}],
+  "date_ranges": [{"start_date": "28daysAgo", "end_date": "yesterday"}],
   "funnel_breakdown": {"dimension": "deviceCategory", "limit": 5}
 }
 ```

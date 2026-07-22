@@ -302,10 +302,14 @@ def _classify_section(pairs, registry, scope_filter, unrecognized=None):
             info["hint"] = hint
         items.append(info)
 
-    counts = {"defined_and_registered": 0, "defined_not_registered": 0,
-              "standard_equivalent": 0}
+    # Derived from param_naming rather than restated, so a new classification
+    # value cannot silently leave this counter one key short. The .get() fallback
+    # covers the remaining gap: an unknown value must not become a KeyError
+    # traceback on the marketer's screen — the report is worth more than the tally.
+    counts = {c: 0 for c in param_naming.CLASSIFICATIONS}
     for it in items:
-        counts[it["classification"]] += 1
+        c = it["classification"]
+        counts[c] = counts.get(c, 0) + 1
 
     defined_names = {n for n, _ in pairs}
     # Same defensive read as param_naming.registry_entries: a corrupt

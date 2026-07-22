@@ -10,7 +10,7 @@ directory; `.claude/skills` in a Claude Code project). Substitute the actual pat
 {
   "dimensions": ["eventName", "date"],
   "metrics": ["eventCount", "totalUsers"],
-  "date_ranges": [{"start_date": "7daysAgo", "end_date": "today"}],
+  "date_ranges": [{"start_date": "7daysAgo", "end_date": "yesterday"}],
   "dimension_filter": { },
   "metric_filter": { },
   "order_bys": [ ],
@@ -18,7 +18,30 @@ directory; `.claude/skills` in a Claude Code project). Substitute the actual pat
   "offset": 0
 }
 ```
-If `date_ranges` is omitted, the last 7 days are used. **With 2 or more entries, GA4 automatically attaches a `dateRange` dimension to the response** (`date_range_0`, `date_range_1`), comparing results row-by-row per range. Warning: **never put `dateRange` in `dimensions` yourself** — it's only ever attached automatically, and adding it explicitly causes GA4 to return a 400 ("does not need to be listed in the Dimensions"). If you do, this is caught and explained locally before the API call.
+> **The last two days are still being processed.** Google states GA4 processing "can take
+> 24-48 hours. During that time, data in your reports may change"
+> ([data freshness](https://support.google.com/analytics/answer/11198161)) — daily data
+> typically settles around 18 hours, intraday runs 2-6 hours behind, and none of it is an SLA.
+> A period ending at `today` or `yesterday` is therefore a **moving figure**, and the response
+> carries `unsettled_ranges` saying so. Never report a dip in the most recent day(s) as a real
+> decline: say the data is still settling, or end the period at `2daysAgo` for a number that
+> will hold. (Only the relative forms are judged — deciding whether an absolute date is
+> "yesterday" would need today's date in the property's timezone.)
+
+> **Comparing two periods: make them the same length, and don't end at `today`.**
+> `7daysAgo..today` is **8** days (both ends inclusive) while `14daysAgo..8daysAgo` is 7 — the
+> obvious-looking pair compares 8 days against 7, so any "up/down X%" carries a spare day.
+> Ending at `today` adds a second skew, since today is still in progress. Use `yesterday` as the
+> end of the recent period. The response reports `date_range_lengths` and warns when the periods
+> differ.
+>
+> **And with a `date` dimension, 2+ ranges return a cross product.** GA4 gives every date against
+> every range, filling `0` where the date is outside that range — measured on a live property,
+> 57 rows per range for 29 and 28 real days. Those zeros mean "not in this period", not "no
+> activity": averaging over the returned rows landed about **half** the true daily figure. Average
+> over the days belonging to each range, or drop the `date` dimension when you only need totals.
+
+If `date_ranges` is omitted, the last 7 days **ending yesterday** are used — GA4's own standard reports end their default range at yesterday for the same reason (see the processing note above). **With 2 or more entries, GA4 automatically attaches a `dateRange` dimension to the response** (`date_range_0`, `date_range_1`), comparing results row-by-row per range. Warning: **never put `dateRange` in `dimensions` yourself** — it's only ever attached automatically, and adding it explicitly causes GA4 to return a 400 ("does not need to be listed in the Dimensions"). If you do, this is caught and explained locally before the API call.
 
 ## Top-level keys per script (important)
 
@@ -51,6 +74,8 @@ so a "top 3 by revenue" query returned the three *worst* performers and looked c
 
 **Cohort dates must be absolute only.** Unlike other reports, which accept relative dates like
 `28daysAgo`/`today`, cohort's `date_range` cannot (GA4 constraint). Use `2026-06-01`-style dates.
+Its `date_range` also takes a **narrower key set** than the `date_ranges[]` entries elsewhere:
+`start_date` and `end_date` only, no `name` — a cohort's label belongs in `cohort.name`.
 
 ## Metrics you must not sum across rows (important)
 
@@ -86,7 +111,11 @@ but only with 2 or more `pivots` entries; see the note under "Pivot" below.)
 - Dimensions: `date`, `eventName`, `pagePath`, `deviceCategory`, `sessionSource`, `country`
 - `dateRange` is a special dimension that only appears in responses. It cannot be put in request `dimensions` (see above).
 - Metrics: `eventCount`, `totalUsers`, `activeUsers`, `screenPageViews`, `sessions`, `keyEvents`
-- If unsure, look it up with `ga4_metadata.py get-metadata`.
+- If unsure, look it up with `ga4_metadata.py get-metadata --search <term>`. The unfiltered
+  catalogue is ~400 dimensions and ~120 metrics (about 12k tokens); `--search` is repeatable
+  and matches API or UI names, and `--kind dimension|metric` drops the other list. A filtered
+  response carries `filtered` with the unfiltered totals, so a narrowed list never reads as
+  the whole catalogue.
 
 ## Custom definitions (custom dimensions and metrics)
 
@@ -189,7 +218,7 @@ echo '{"dimensions":["eventName"],"metrics":["eventCount"],"order_bys":[{"metric
   | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_query.py
 
 # Last 7 days vs previous 7 days event count comparison
-echo '{"metrics":["eventCount"],"date_ranges":[{"start_date":"7daysAgo","end_date":"today"},{"start_date":"14daysAgo","end_date":"8daysAgo"}]}' \
+echo '{"metrics":["eventCount"],"date_ranges":[{"start_date":"7daysAgo","end_date":"yesterday"},{"start_date":"14daysAgo","end_date":"8daysAgo"}]}' \
   | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_query.py
 ```
 
@@ -239,7 +268,7 @@ Request spec:
 {
   "dimensions": ["country", "deviceCategory"],
   "metrics": ["eventCount", "activeUsers"],
-  "date_ranges": [{"start_date": "7daysAgo", "end_date": "today"}],
+  "date_ranges": [{"start_date": "7daysAgo", "end_date": "yesterday"}],
   "pivots": [
     {"field_names": ["country"], "limit": 10,
      "order_bys": [{"metric": "eventCount", "desc": true}],
@@ -253,6 +282,8 @@ Request spec:
 - Each entry in `pivots` is one axis. The dimension(s) in `field_names` (required) must also be present in top-level `dimensions`.
 - Per-pivot optional fields: `limit` (defaults to the API default of 10), `offset`, `order_bys` (same syntax as runReport), `metric_aggregations`.
 - `metric_aggregations`: `TOTAL`, `MINIMUM`, `MAXIMUM`, `COUNT`. When requested, an `aggregates` row is added to the response (the axis dimension value there is a special value like `RESERVED_TOTAL`).
+  Pivot keeps these in a **separate** `aggregates` key, so the main `rows` stay a clean breakdown.
+  **The funnel does not** — see the warning under the funnel breakdown recipe below.
   **Confirmed in practice: this requires 2 or more entries in `pivots[]`.** With a single pivot, GA4 silently
   returns zero `aggregates` rows — no error, the `aggregates` key just doesn't appear in the response, which
   reads the same as "nothing requested." Use the 2-pivot shape shown in the example below (a second pivot
@@ -267,7 +298,7 @@ echo '{"dimensions":["country","deviceCategory"],"metrics":["eventCount"],"pivot
   | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_pivot.py
 
 # Compare the last two periods per event (dateRange goes only in the last pivot axis, not in dimensions)
-echo '{"dimensions":["eventName"],"metrics":["eventCount"],"date_ranges":[{"start_date":"14daysAgo","end_date":"8daysAgo"},{"start_date":"7daysAgo","end_date":"today"}],"pivots":[{"field_names":["eventName"],"limit":10,"order_bys":[{"metric":"eventCount","desc":true}]},{"field_names":["dateRange"],"limit":2}]}' \
+echo '{"dimensions":["eventName"],"metrics":["eventCount"],"date_ranges":[{"start_date":"14daysAgo","end_date":"8daysAgo"},{"start_date":"7daysAgo","end_date":"yesterday"}],"pivots":[{"field_names":["eventName"],"limit":10,"order_bys":[{"metric":"eventCount","desc":true}]},{"field_names":["dateRange"],"limit":2}]}' \
   | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_pivot.py
 ```
 
@@ -370,7 +401,7 @@ Request spec:
     {"name": "Purchase", "event_name": "purchase"}
   ],
   "is_open_funnel": false,
-  "date_ranges": [{"start_date": "28daysAgo", "end_date": "today"}],
+  "date_ranges": [{"start_date": "28daysAgo", "end_date": "yesterday"}],
   "funnel_visualization_type": "STANDARD_FUNNEL",
   "funnel_breakdown": {"dimension": "deviceCategory", "limit": 5},
   "limit": 250
@@ -416,7 +447,7 @@ is explained and it's blocked):
 ### Example run
 ```bash
 # page_view -> add_to_cart -> purchase funnel, broken down by device
-echo '{"steps":[{"name":"Page view","event_name":"page_view"},{"name":"Add to cart","event_name":"add_to_cart"},{"name":"Purchase","event_name":"purchase"}],"date_ranges":[{"start_date":"28daysAgo","end_date":"today"}],"funnel_breakdown":{"dimension":"deviceCategory","limit":5}}' \
+echo '{"steps":[{"name":"Page view","event_name":"page_view"},{"name":"Add to cart","event_name":"add_to_cart"},{"name":"Purchase","event_name":"purchase"}],"date_ranges":[{"start_date":"28daysAgo","end_date":"yesterday"}],"funnel_breakdown":{"dimension":"deviceCategory","limit":5}}' \
   | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_funnel.py
 ```
 
@@ -430,7 +461,7 @@ Standard item-scoped dimensions/metrics (`itemCategory`, `itemName`, `itemId`, `
 `itemsPurchased`, `itemsViewed`, ...) are queryable without any registration — see "Custom
 definitions" above for the item-scoped custom ones (`customItem:`).
 ```bash
-echo '{"dimensions":["itemCategory"],"metrics":["itemRevenue","itemsPurchased"],"date_ranges":[{"start_date":"30daysAgo","end_date":"today"}],"order_bys":[{"metric":"itemRevenue","desc":true}]}' \
+echo '{"dimensions":["itemCategory"],"metrics":["itemRevenue","itemsPurchased"],"date_ranges":[{"start_date":"30daysAgo","end_date":"yesterday"}],"order_bys":[{"metric":"itemRevenue","desc":true}]}' \
   | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_query.py
 ```
 > Warning: **item-scoped dimension values can carry raw HTML entities** if that's how the site's
@@ -565,11 +596,30 @@ business result.** Say "this isn't being tracked — the site never sends the `r
 Metrics covered: refund, promotion (`view_promotion`/`select_promotion`), item list
 (`view_item_list`/`select_item`), cart, checkout, item view, and purchase-backed metrics.
 
+The key maps each metric to the **list** of events that could fill it. Most have exactly one, but a
+purchase on an app arrives as `in_app_purchase` or an `app_store_subscription_*` event, so
+`transactions` and `purchaseRevenue` name all four — quote the list rather than picking the first,
+or you will send an app marketer to instrument the wrong thing.
+
+If `.ga4/collected_events.json` is more than 30 days old, the note **hedges instead of asserting**
+("may mean not tracked") and asks for a refresh. A months-old snapshot cannot support a present-tense
+claim that the site still does not send the event — tracking added since then would not appear in it.
+Refresh with the ga-taxonomy skill, then re-read the answer.
+
 Two limits worth knowing. The check stays silent when `.ga4/collected_events.json` is absent (run
 ga-taxonomy's event collection first) or describes a different property. And it only covers metrics
 backed by a whole **event** — `shippingAmount`, `taxAmount` and `itemDiscountAmount` depend on
 *parameters inside* the purchase event, which the inventory cannot see, so a zero there is still
 ambiguous. If a marketer asks about those, check the taxonomy for the parameter before answering.
+
+> Warning: **`funnel_breakdown` mixes GA4's aggregate row in with the breakdown values.**
+> Measured live, a device breakdown came back as `RESERVED_TOTAL`=392, `mobile`=235,
+> `desktop`=155, `tablet`=2 — the total sitting in the same `rows` list as its own parts.
+> Two quiet ways to get this wrong: reporting `RESERVED_TOTAL` as a device category, or
+> adding the rows up and landing on exactly twice the real figure. The response now carries
+> `reserved_total_row_indexes` and a `note` naming those rows — exclude them before ranking
+> or totalling. (Pivot has the same reserved values but keeps them in a separate
+> `aggregates` key, so only the funnel needs this care.)
 
 ### Cart-to-purchase funnel, filtered to one device (`ga4_funnel.py`)
 The natural-looking mistake is mixing a step's `field`/`event_name` mode with a top-level `and` —
@@ -579,7 +629,7 @@ purchases). To combine an event with another condition, use `filter_expression` 
 condition inside the `and`/`or`/`not` list — nothing sits alongside it:
 ```bash
 # Correct: everything nested inside filter_expression's and[]
-echo '{"steps":[{"name":"Add to cart","event_name":"add_to_cart"},{"name":"Mobile purchase","filter_expression":{"and":[{"event_name":"purchase"},{"field":"deviceCategory","value":"mobile"}]}}],"date_ranges":[{"start_date":"30daysAgo","end_date":"today"}]}' \
+echo '{"steps":[{"name":"Add to cart","event_name":"add_to_cart"},{"name":"Mobile purchase","filter_expression":{"and":[{"event_name":"purchase"},{"field":"deviceCategory","value":"mobile"}]}}],"date_ranges":[{"start_date":"30daysAgo","end_date":"yesterday"}]}' \
   | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_funnel.py
 ```
 The same rule applies to `dimension_filter`/`metric_filter` on the other four scripts: don't put a
@@ -592,7 +642,7 @@ more entries** (confirmed live: with a single pivot, GA4 returns an empty `aggre
 error — it silently looks like the option did nothing). Add a second pivot over any dimension —
 even one you don't otherwise care about — to unlock it:
 ```bash
-echo '{"dimensions":["itemCategory","deviceCategory"],"metrics":["itemRevenue"],"pivots":[{"field_names":["itemCategory"],"limit":10,"order_bys":[{"metric":"itemRevenue","desc":true}],"metric_aggregations":["TOTAL"]},{"field_names":["deviceCategory"],"limit":5}],"date_ranges":[{"start_date":"30daysAgo","end_date":"today"}]}' \
+echo '{"dimensions":["itemCategory","deviceCategory"],"metrics":["itemRevenue"],"pivots":[{"field_names":["itemCategory"],"limit":10,"order_bys":[{"metric":"itemRevenue","desc":true}],"metric_aggregations":["TOTAL"]},{"field_names":["deviceCategory"],"limit":5}],"date_ranges":[{"start_date":"30daysAgo","end_date":"yesterday"}]}' \
   | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_pivot.py
 ```
 
@@ -659,11 +709,29 @@ name the truncated axis explicitly. For example, if `pivot_axes[0]` is
 > wrong. Name the axis by joining its fields, e.g. `country x city`, and describe it as
 > "the **combination** was truncated" — e.g. "top 3 of 420 total country x city combinations."
 
+> **An empty funnel can be data retention, not zero conversions.** Google states the retention
+> setting "does not affect standard aggregated reports ... only explorations and funnel reports"
+> ([data retention](https://support.google.com/analytics/answer/7667196)) — and `runFunnelReport`
+> is a funnel report. Measured on a property set to 14 months, for January 2025: the funnel came
+> back with **zero rows and no error**, while `runReport` over the identical period returned 783
+> `add_to_cart` and 136 `purchase` events. Standard properties can be set to **2 months**, so the
+> boundary is often much nearer than it sounds.
+>
+> The response carries `beyond_retention_days` when the period reaches past it. Report that the
+> funnel cannot see that far and verify the events with `ga4_query.py` — and **ignore the
+> `steps_without_data` note in that case**, since it says GA4 omits zero-reach steps and would
+> confirm the wrong conclusion. **The key's absence is not an all-clear** — it is also absent when
+> the retention setting was never recorded. In that case an empty funnel carries a note saying the
+> check could not run; verify with `ga4_query.py` rather than reporting a zero, and re-select the
+> property with the ga-auth skill to record the setting.
+
 Keys that appear only in funnel responses:
 
 | Key | Meaning |
 |---|---|
 | `steps_without_data` | Names of requested steps that **had no row in the response** (usually meaning zero users reached them) |
+| `beyond_retention_days` | How far the period reaches past the property's data retention. Present only when the retention setting is on file — its **absence is not proof the period is inside retention**. When the funnel is empty and the setting is unknown, the `note` says the check could not run; treat that as "verify with `ga4_query.py`", not as a clean bill of health |
+| `reserved_total_row_indexes` | Row indexes in a `funnel_breakdown` whose dimension is a `RESERVED_` value. `RESERVED_TOTAL` already equals the sum of the rows beside it, so adding everything up **doubles the total**; `RESERVED_(other)` is the opposite — the collapsed long tail, which belongs in a total but cannot be broken down further. Never report either as a category |
 | `note` | A human-readable explanation of the above |
 
 Don't assert `steps_without_data` means "zero users" as fact — the API didn't say "zero", it simply

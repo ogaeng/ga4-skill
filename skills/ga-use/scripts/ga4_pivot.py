@@ -4,7 +4,7 @@ Cross-tab (pivot) report. Extended JSON spec (stdin or --input):
 {
   "dimensions": ["country", "deviceCategory"],
   "metrics": ["eventCount"],
-  "date_ranges": [{"start_date": "7daysAgo", "end_date": "today"}],
+  "date_ranges": [{"start_date": "7daysAgo", "end_date": "yesterday"}],
   "pivots": [
     {"field_names": ["country"], "limit": 10,
      "order_bys": [{"metric": "eventCount", "desc": true}],
@@ -20,6 +20,7 @@ ga4_reporting module.
 """
 from ga4_common import get_data_client
 from ga4_reporting import (
+    DEFAULT_RANGE,
     build_date_ranges,
     require_string_list,
     build_filter_expression,
@@ -28,8 +29,6 @@ from ga4_reporting import (
     run_cli,
     shape_pivot_response,
 )
-
-DEFAULT_RANGE = {"start_date": "7daysAgo", "end_date": "today"}
 
 
 # ---- request assembly ------------------------------------------------------

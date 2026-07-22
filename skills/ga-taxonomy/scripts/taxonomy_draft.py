@@ -7,7 +7,8 @@ import json
 import sys
 
 from ga4_common import collected_events_path, ga4_dir
-from taxonomy_schema import AUTO_COLLECTED_EVENTS, OPERATIONAL_HEADERS
+from taxonomy_schema import (AUTO_COLLECTED_EVENTS, OPERATIONAL_HEADERS,
+                             RECOMMENDED_EVENTS)
 
 # Standard descriptions for GA4's automatically collected / enhanced
 # measurement events, keyed by event name. taxonomy_schema.AUTO_COLLECTED_EVENTS
@@ -27,8 +28,20 @@ def build_draft_rows(collected):
         name = ev.get("name", "")
         if not name:
             continue
+        # Auto-collected wins over recommended when a name is in both (only
+        # ad_impression is, and its description says so). Mis-labelling a name
+        # the author DOES control as auto-collected would tell them not to
+        # document it, which costs more than the reverse.
         if name in AUTO_EVENTS:
             category, desc = "Auto-collected", AUTO_EVENTS[name]
+        elif name in RECOMMENDED_EVENTS:
+            # Google defines what these mean, so hand back the definition rather
+            # than a blank row for one of the best-documented events in GA4 —
+            # `purchase` drafted as an empty line is how a taxonomy ends up
+            # defining it as something non-standard, upstream of every ecommerce
+            # analysis that follows. Still the author's to confirm: this says
+            # what the name means, not that the site sends it correctly.
+            category, desc = "Recommended", RECOMMENDED_EVENTS[name]
         else:
             category, desc = "(Uncategorized)", ""
         # What's actually collected only has the collection key, so both the event label and

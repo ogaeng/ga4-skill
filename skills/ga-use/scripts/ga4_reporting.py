@@ -411,21 +411,21 @@ def build_date_ranges(ranges, alpha=False):
         raise ValueError(
             f"date_ranges must be an array: {ranges!r}. "
             'Wrap it in an array even for a single period — '
-            '[{"start_date": "28daysAgo", "end_date": "today"}]'
+            '[{"start_date": "28daysAgo", "end_date": "yesterday"}]'
         )
     out = []
     for r in ranges:
         if not isinstance(r, dict):
             raise ValueError(
                 f"date_ranges item must be an object: {r!r}. "
-                'Example: {"start_date": "28daysAgo", "end_date": "today"}'
+                'Example: {"start_date": "28daysAgo", "end_date": "yesterday"}'
             )
         check_spec_keys(r, DATE_RANGE_KEYS, script="date_ranges item")
         missing = [k for k in ("start_date", "end_date") if k not in r]
         if missing:
             raise ValueError(
                 f"date_ranges item is missing {', '.join(missing)}: {r!r}. "
-                'Both are required — {"start_date": "28daysAgo", "end_date": "today"}'
+                'Both are required — {"start_date": "28daysAgo", "end_date": "yesterday"}'
             )
         kw = {"start_date": r["start_date"], "end_date": r["end_date"]}
         if r.get("name"):
@@ -569,9 +569,18 @@ def prepend_note(out, text):
     directly, which is how one of them silently overwrote another; the ordering
     rule (most answer-changing message first) only works if adding is uniform.
     Mutates out, like the other _add_* helpers on this path.
+
+    Messages are joined with a newline rather than run together in prose. With
+    several producers, up to four fire at once in practice — a live query hitting
+    an untracked metric, an unset dimension and a non-additive metric produced
+    one 900-character paragraph chained by "Also: ... Also: ...". Nobody reads
+    that raw (SKILL.md forbids showing script output to the marketer), but the
+    consumer is a model summarising it, and a point buried mid-paragraph is much
+    easier to drop than one standing on its own line. Separate lines also make
+    the ordering visible instead of implied.
     """
     existing = out.get("note")
-    out["note"] = f"{text} Also: {existing}" if existing else text
+    out["note"] = f"{text}\n{existing}" if existing else text
     return out
 
 
@@ -649,39 +658,28 @@ def _add_non_additive_note(out, dim_headers, met_headers):
         f"{', '.join(found)}. "
         "If you need a true total, query again for the same period with no dimensions."
     ))
-    # NOTE: "note" now has EIGHT producers. Keep this list current — it named only
-    # two for a while, and producers kept being added without updating it, which
-    # is how a comment that reads as a completed survey becomes wrong. It has
-    # now been corrected in three consecutive sessions; assume the next producer
-    # will be added by someone who does not read this line, and check the count
-    # against the code rather than trusting it.
-    #   0. _add_response_metadata (sampled / withheld / "(other)" collapsed)
-    #   1. this one (non-additive metrics)
-    #   2. shape_report_response's empty-response note (headers and rows all empty)
-    #   3. shape_funnel_response's missing-steps note
-    #   4. add_empty_filter_note (zero rows behind a filter) — run_cli
-    #   5. add_unset_dimension_note ("(not set)" rows) — run_cli
-    #   6. add_missing_date_note (days GA4 dropped) — run_cli
-    #   7. add_uninstrumented_metric_note (zero because untracked) — run_cli
-    # 0 runs first inside shape_report_response, so 1 and 2 land after it and
-    # keep its text via prepend_note — that is fine, because 0 is about whether
-    # the numbers can be quoted at all and the later ones then read as detail.
-    # 1 and 2 cannot both fire: this one needs dim_headers, that one needs them
-    # empty. 3 is reachable only through the funnel path, which never runs 1 or 2.
-    # 4-7 run in run_cli in that order, and each prepends rather than replaces
-    # — the earlier text survives after "Also:". The ordering is ranked by how
-    # much each changes the answer, so the last applied leads: 7 says the number
-    # does not mean what it appears to mean at all; 6 says rows are missing from
-    # what looks like a complete series; 5 says a breakdown row is not a
-    # category; 4 says the number may be an artifact of the filter; 1-3 explain
-    # a number that is real. None of 4-7 can fire on
-    # funnel — funnel rejects top-level dimension_filter/metric_filter, reads no
-    # `metrics` key, and keeps its rows inside funnel_table rather than at the
-    # top level, so each guard misses independently.
-    # Every producer must go through prepend_note rather than assigning "note"
-    # directly; direct assignment is what let one silently overwrite another.
-    # Adding a ninth producer, or a non-additive check to funnel, breaks this —
-    # check here first, then either split the key or merge the messages.
+    # There are two groups of "note" producers. This is one of the *shaping*
+    # producers, which run inside shape_report_response / shape_funnel_response
+    # while the response is being built:
+    #   - _add_response_metadata (sampled / withheld / "(other)" collapsed)
+    #   - this one (non-additive metrics)
+    #   - shape_report_response's empty-response note (headers and rows all empty)
+    #   - shape_funnel_response's missing-steps note
+    # _add_response_metadata runs first, so the others land above it via
+    # prepend_note — correct, because it decides whether the numbers can be
+    # quoted at all and the rest then read as detail. This one and the
+    # empty-response note cannot both fire (one needs dim_headers, the other
+    # needs them empty); the missing-steps note is funnel-only.
+    #
+    # The second group is the run_cli pipeline, and its order is defined by the
+    # _NOTE_PIPELINE tuple rather than by prose — an earlier version of this
+    # comment enumerated those producers too and went stale twice, once claiming
+    # eight when there were fourteen. Do not restate them here.
+    #
+    # What still holds across both groups: every producer goes through
+    # prepend_note rather than assigning "note" directly. Direct assignment is
+    # what let one producer silently overwrite another, and a test now enforces
+    # this mechanically (test_no_producer_bypasses_prepend_note).
 
 
 def shape_report_response(resp):
@@ -831,6 +829,72 @@ def _shape_funnel_sub(sub):
     }
 
 
+# GA4 marks the aggregate row inside a breakdown with a reserved dimension
+# value rather than a separate field. In a funnel with funnel_breakdown, that
+# total lands **in the same rows list** as the real breakdown values:
+#
+#   deviceCategory=RESERVED_TOTAL  activeUsers=392   <- the total
+#   deviceCategory=mobile          activeUsers=235
+#   deviceCategory=desktop         activeUsers=155
+#   deviceCategory=tablet          activeUsers=2     (235+155+2 = 392)
+#
+# Two ways to be wrong, both quiet. Read as a category, "RESERVED_TOTAL" is a
+# device nobody has ever heard of. Summed, the rows come to exactly twice the
+# real figure because the total is counted alongside its own parts.
+#
+# Pivot has the same reserved values but keeps them in a separate `aggregates`
+# key, which is why only the funnel path needed this. Documented for pivot in
+# analysis-guide; the funnel case was in neither the code nor the docs.
+RESERVED_DIMENSION_PREFIX = "RESERVED_"
+
+
+def _flag_reserved_total_rows(sub):
+    """Names the aggregate rows GA4 mixed into a breakdown, so they aren't summed."""
+    rows = sub.get("rows")
+    headers = sub.get("dimension_headers")
+    if not isinstance(rows, list) or not isinstance(headers, list):
+        return sub
+    # Collect the values actually seen rather than asserting one. The check
+    # matches the whole RESERVED_ prefix, and GA4 also emits RESERVED_(other) —
+    # a leftover bucket, not a total. Naming it "RESERVED_TOTAL" and saying it
+    # equals the sum of its neighbours would be two false statements about the
+    # same row, on a path whose entire purpose is stopping a double count.
+    total_rows, seen_values = [], []
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        found = [row[h] for h in headers
+                 if isinstance(row.get(h), str)
+                 and row[h].startswith(RESERVED_DIMENSION_PREFIX)]
+        if found:
+            total_rows.append(i)
+            seen_values.extend(found)
+    if not total_rows:
+        return sub
+    sub["reserved_total_row_indexes"] = total_rows
+    listed = ", ".join(sorted(set(seen_values)))
+    note = (
+        f"{len(total_rows)} of these rows are GA4 aggregate rows, not breakdown "
+        f"values — their dimension reads {listed} (indexes "
+        f"{', '.join(str(i) for i in total_rows)}). Do not report that as a category."
+    )
+    # The doubling warning belongs only to the TOTAL rows. RESERVED_(other) holds
+    # what did not fit the breakdown, so it adds to the rest instead of repeating it.
+    if any(v == f"{RESERVED_DIMENSION_PREFIX}TOTAL" for v in seen_values):
+        note += (
+            f" Do not add the rows up either: a {RESERVED_DIMENSION_PREFIX}TOTAL row "
+            "already equals the sum of the rows beside it, so a total taken over "
+            "everything comes out double."
+        )
+    if any(v.endswith("(other)") for v in seen_values):
+        note += (
+            f" A {RESERVED_DIMENSION_PREFIX}(other) row is the opposite case — it is "
+            "the leftover bucket GA4 collapsed the long tail into, so it belongs in a "
+            "total but cannot be broken down any further."
+        )
+    return prepend_note(sub, note)
+
+
 def shape_funnel_response(resp, step_names=None):
     """Shape a RunFunnelReportResponse. (pure Python)
 
@@ -862,6 +926,10 @@ def shape_funnel_response(resp, step_names=None):
     if viz is not None and (viz.dimension_headers or viz.metric_headers or viz.rows):
         out["funnel_visualization"] = _shape_funnel_sub(viz)
 
+    for sub in ("funnel_table", "funnel_visualization"):
+        if out.get(sub) is not None:
+            _flag_reserved_total_rows(out[sub])
+
     table_out = out.get("funnel_table")
     if step_names and table_out is not None:
         rows = table_out.get("rows", [])
@@ -876,14 +944,16 @@ def shape_funnel_response(resp, step_names=None):
             missing = [n for i, n in enumerate(step_names) if i not in seen]
             if missing:
                 out["steps_without_data"] = missing
-                # NOTE: "note" is also used by _add_non_additive_note. See the
-                # comment above — adding a non-additive check to funnel would
-                # cause one of the two to overwrite the other.
-                out["note"] = (
+                # Goes through prepend_note like every other producer. Nothing
+                # else writes "note" on the funnel path today, but the direct
+                # assignment this replaces is precisely the shape that let one
+                # producer overwrite another elsewhere — and a test now enforces
+                # that no producer writes the key by hand.
+                prepend_note(out, (
                     f"Only {len(seen)} of the {len(step_names)} requested steps are in the response. "
                     f"The rest ({', '.join(missing)}) have no row in the response — GA4 omits the row "
                     "for any step that zero users reached, so this usually means zero users."
-                )
+                ))
     return out
 
 
@@ -948,16 +1018,7 @@ def diagnosable_field_names(spec):
     it only costs us a diagnosis, whereas passing it on would make the RPC fail
     and cost us the whole diagnosis.
     """
-    def names(value):
-        out = []
-        for item in value if isinstance(value, (list, tuple)) else []:
-            if isinstance(item, str):
-                out.append(item)
-            elif isinstance(item, dict) and isinstance(item.get("name"), str):
-                out.append(item["name"])
-        return out
-
-    return names(spec.get("dimensions")), names(spec.get("metrics"))
+    return _spec_names(spec.get("dimensions")), _spec_names(spec.get("metrics"))
 
 
 def find_incompatible_pairs(property_id, spec, client=None):
@@ -981,8 +1042,18 @@ def find_incompatible_pairs(property_id, spec, client=None):
         return []
 
     if client is None:
+        # Inside the per-field try below this would already be covered, but the
+        # client is built once, outside it. That mattered: this function runs from
+        # run_cli's `except` block, so an exception here raises *during* handling
+        # of the original error and both escape as a raw traceback with no JSON at
+        # all — the marketer loses the GA4 message they were owed and gets a stack
+        # trace instead. load_credentials refreshes and rewrites an expired token,
+        # so RefreshError and OSError are ordinary outcomes, not exotic ones.
         from ga4_common import get_data_client
-        client = get_data_client()
+        try:
+            client = get_data_client()
+        except Exception:  # noqa: BLE001 - see docstring: diagnosis must not raise
+            return []
 
     requested = {name for name, _ in fields}
     pairs = set()
@@ -1022,6 +1093,358 @@ def incompatibility_hint(pairs):
         "cartToViewRate) are unaffected and can stay in either half. "
         "Re-run the conflicting half as a second query and report the numbers "
         "side by side; do not reconcile them into one row."
+    )
+
+
+# ---- a funnel reaching past the property's data retention -------------------
+#
+# Google: the data retention setting "does not affect standard aggregated
+# reports ... The data retention setting only affects explorations and funnel
+# reports" (support.google.com/analytics/answer/7667196, checked 2026-07-22).
+# runFunnelReport is a funnel report, so it is limited; runReport is not.
+#
+# Measured on a live property set to 14 months, for January 2025:
+#   runReport   add_to_cart 783, purchase 136
+#   funnel      row_count 0, no error
+#
+# The wrong answer is bad on its own — "nobody converted last January" — but
+# what makes it worse is that shape_funnel_response's own missing-steps note
+# then says GA4 omits steps with zero reach, "so this usually means zero users".
+# The reassurance lands on top of the wrong number.
+#
+# Only relative start dates are judged by offset; absolute ones are compared
+# against today in UTC, which can be a day out from the property's timezone.
+# At a 14-month boundary a day does not change the verdict, and the note is
+# phrased as a likely cause rather than a certainty.
+_MONTH_DAYS = 30.44
+
+
+def funnel_exceeds_retention(spec, retention_months):
+    """Days by which the funnel's start predates retention, or None if it doesn't."""
+    from datetime import date
+
+    if not retention_months or not isinstance(spec, dict):
+        return None
+    ranges = spec.get("date_ranges") or []
+    if not isinstance(ranges, list):
+        return None
+    limit = int(retention_months * _MONTH_DAYS)
+    worst = None
+    for entry in ranges:
+        if not isinstance(entry, dict):
+            continue
+        start = entry.get("start_date")
+        offset = _day_offset(start)
+        if offset is None:
+            try:
+                offset = (date.today() - date.fromisoformat(str(start))).days
+            except (TypeError, ValueError):
+                continue
+        if offset > limit:
+            beyond = offset - limit
+            worst = beyond if worst is None else max(worst, beyond)
+    return worst
+
+
+def add_funnel_retention_note(result, spec, retention_months):
+    """Explains an empty funnel that is really a retention boundary, not a zero."""
+    if not isinstance(result, dict):
+        return result
+    table = result.get("funnel_table")
+    empty = isinstance(table, dict) and not table.get("rows")
+    beyond = funnel_exceeds_retention(spec, retention_months)
+    if beyond is None:
+        # An empty funnel with no retention value to check against is the exact
+        # situation this whole check exists for, arriving with the check turned
+        # off. retention_months comes from the saved config, and it is absent
+        # whenever the property was selected before ga-auth started storing it or
+        # the Admin lookup failed (ga4_admin.py swallows that failure by design so
+        # it does not cost the currency and timezone). Staying silent hands the
+        # floor to the steps_without_data note, which says zero reach "usually
+        # means zero users" — a confident wrong answer. Say the check did not run.
+        if empty and not retention_months:
+            return prepend_note(result, (
+                "This funnel returned nothing, and the property's data retention "
+                "setting is not on file, so it could not be checked. Beyond retention "
+                "a funnel returns zero rows with no error, which looks identical to "
+                "nobody converting. Before reporting zero, run the same period through "
+                "ga4_query.py — retention does not limit standard reports. Re-selecting "
+                "the property with the ga-auth skill records the setting and turns this "
+                "check on."
+            ))
+        return result
+    lead = (
+        "This funnel returned nothing, and its period starts about "
+        f"{beyond} day(s) before the property's {retention_months}-month data "
+        "retention. That is the most likely reason — not that nobody converted. "
+        if empty else
+        "Part of this funnel's period predates the property's "
+        f"{retention_months}-month data retention (by about {beyond} day(s)), so it "
+        "only covers the part inside the window. "
+    )
+    return prepend_note({**result, "beyond_retention_days": beyond}, lead + (
+        "Retention limits funnels and explorations but NOT standard reports, so the "
+        "same period still answers through ga4_query.py — use it to check whether the "
+        "events were there, and say the funnel cannot reach that far rather than "
+        "reporting zero conversions."
+    ))
+
+
+# ---- data GA4 has not finished processing -----------------------------------
+#
+# Google states that GA4 "data processing can take 24-48 hours. During that time,
+# data in your reports may change" (support.google.com/analytics/answer/11198161,
+# checked 2026-07-22), with daily data typically settling around 18 hours and
+# intraday running 2-6 hours behind. It is explicitly not an SLA.
+#
+# So a report whose period reaches today or yesterday is a moving figure. The
+# wrong answer that produces is specific and common: "yesterday's revenue fell
+# 30%" when yesterday simply has not finished arriving. A marketer acts on that
+# — pauses a campaign, escalates to a developer — over a number that will be
+# higher tomorrow.
+#
+# Only the relative forms are judged, because their distance from today is
+# arithmetic and needs no timezone. An absolute date would have to be compared
+# against "today in the property's timezone", and this process should not be
+# guessing at that; anyone writing an absolute date for yesterday computed it
+# deliberately anyway.
+UNSETTLED_DAYS = 2
+
+
+def unsettled_range_ends(spec):
+    """Range labels whose end date is recent enough that GA4 may still change it."""
+    out = []
+    ranges = (spec.get("date_ranges") if isinstance(spec, dict) else None) or []
+    for i, entry in enumerate(ranges):
+        if not isinstance(entry, dict):
+            continue
+        offset = _day_offset(entry.get("end_date"))
+        if offset is not None and offset < UNSETTLED_DAYS:
+            out.append(entry.get("name") or f"date_range_{i}")
+    return out
+
+
+def add_unsettled_data_note(result, spec):
+    """Warns that the most recent days in the period are still being processed."""
+    if not isinstance(result, dict) or not isinstance(spec, dict):
+        return result
+    labels = unsettled_range_ends(spec)
+    if not labels:
+        return result
+    return prepend_note({**result, "unsettled_ranges": labels}, (
+        f"The period(s) {', '.join(labels)} run up to today or yesterday, and GA4 "
+        "keeps processing for 24-48 hours — these figures will still change. Do not "
+        "report a drop in the most recent day(s) as a real decline; say the data is "
+        "still settling, or end the period two days back for a number that will hold."
+    ))
+
+
+# ---- comparing two periods --------------------------------------------------
+#
+# Two separate ways a period-over-period question comes back wrong, both
+# measured on a live property with the exact shape the guide recommends
+# (28daysAgo..today vs 56daysAgo..29daysAgo).
+#
+# 1. Unequal lengths. "28daysAgo..today" is 29 days (both ends inclusive) while
+#    "56daysAgo..29daysAgo" is 28. So the recommended comparison puts 29 days
+#    against 28 and any "up/down X%" carries a spare day. Lengths are pure
+#    arithmetic on the offsets — no timezone needed, which matters because this
+#    process does not know the property's.
+#
+# 2. Zero-filled rows. With two ranges AND a `date` dimension, GA4 returns the
+#    cross product: every date against every range, filling 0 where the date
+#    falls outside that range. Measured: 57 rows per range for 29 and 28 real
+#    days. Averaging over the returned rows gave 588 sessions/day against a true
+#    1155 — half. And each 0 reads as "no traffic that day" rather than "that
+#    day is not in this period".
+#
+# Membership is deliberately not computed. Telling a real zero inside the range
+# from an out-of-range zero needs the property's timezone to resolve "today",
+# and an off-by-one near midnight would be worse than the warning it replaces.
+# The cross-product shape is deterministic, so the warning is stated from the
+# request alone.
+_DAYS_AGO = _re.compile(r"^(\d+)daysAgo$")
+
+
+def _day_offset(value):
+    """Days before today for a GA4 relative date, or None if not one."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if value == "today":
+        return 0
+    if value == "yesterday":
+        return 1
+    m = _DAYS_AGO.match(value)
+    return int(m.group(1)) if m else None
+
+
+def date_range_lengths(spec):
+    """{range label: length in days} for ranges whose length can be computed exactly."""
+    from datetime import date
+
+    out = {}
+    ranges = (spec.get("date_ranges") if isinstance(spec, dict) else None) or []
+    for i, entry in enumerate(ranges):
+        if not isinstance(entry, dict):
+            continue
+        label = entry.get("name") or f"date_range_{i}"
+        start, end = entry.get("start_date"), entry.get("end_date")
+        so, eo = _day_offset(start), _day_offset(end)
+        if so is not None and eo is not None:
+            out[label] = so - eo + 1
+            continue
+        # A mixed range ("2026-06-01" to "yesterday") used to be dropped, and
+        # dropping it silenced the whole check: with only one range left
+        # measurable there is nothing to compare, so an unequal pair produced no
+        # warning at all — not "lengths differ", not "could not check". Resolving
+        # the relative side against today is the same approximation
+        # funnel_exceeds_retention already makes a few hundred lines up; refusing
+        # it only here was an inconsistency, and a day of timezone skew cannot
+        # turn a 28-day period into a 30-day one.
+        sd, ed = _as_date(start), _as_date(end)
+        if sd is None or ed is None:
+            continue                            # unrecognised: say nothing
+        out[label] = (ed - sd).days + 1
+    return out
+
+
+def _as_date(value):
+    """A relative ("28daysAgo") or absolute ("2026-06-01") date as a date object."""
+    from datetime import date, timedelta
+
+    offset = _day_offset(value)
+    if offset is not None:
+        return date.today() - timedelta(days=offset)
+    try:
+        return date.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def has_approximate_range(spec):
+    """True when some range mixes a relative end with an absolute one.
+
+    Such a length is resolved against *this machine's* today, while GA4 resolves
+    it in the property's timezone — so it can be one day out either way. That
+    uncertainty is why these ranges used to be dropped entirely, but dropping
+    them silenced the comparison instead of qualifying it. Keeping the length and
+    raising the warning threshold to more than a day preserves the original
+    caution without losing the check: the mismatches worth catching are someone
+    comparing 30 days against 7, not 28 against 29.
+    """
+    for entry in (spec.get("date_ranges") if isinstance(spec, dict) else None) or []:
+        if not isinstance(entry, dict):
+            continue
+        rel = [_day_offset(entry.get(k)) is not None for k in ("start_date", "end_date")]
+        if rel[0] != rel[1]:
+            return True
+    return False
+
+
+def add_period_comparison_notes(result, spec):
+    """Warns about unequal periods and about GA4's zero-filled cross-product rows."""
+    if not isinstance(result, dict) or not isinstance(spec, dict):
+        return result
+    ranges = spec.get("date_ranges") or []
+    if not isinstance(ranges, list) or len(ranges) < 2:
+        return result
+
+    # Applied in ascending priority, like the run_cli pipeline: prepend_note puts
+    # the newest note on top, so the zero-fill warning is applied LAST to lead.
+    # These two were the other way round, which contradicted this module's own
+    # measurement — zero-fill halves the daily average (588 against a true 1155
+    # in the note below's source), while an unequal length is off by one day out
+    # of twenty-eight. Ranking the smaller error first is exactly the "most
+    # answer-changing note first" rule inverted.
+    out = result
+
+    lengths = date_range_lengths(spec)
+    values = set(lengths.values())
+    # A one-day spread is within the timezone uncertainty of an approximated
+    # range, so it is not evidence of anything there. With every range measured
+    # exactly, one day is a real difference and still worth saying.
+    spread = max(values) - min(values) if values else 0
+    threshold = 1 if has_approximate_range(spec) else 0
+    if len(values) > 1 and spread > threshold:
+        listed = ", ".join(f"{name} {n}d" for name, n in lengths.items())
+        approx = (" One of these periods mixes a relative end with an absolute one, so "
+                  "its length is resolved against this machine's date and may be a day "
+                  "out; check it against the property's timezone before quoting it."
+                  if has_approximate_range(spec) else "")
+        out = prepend_note({**out, "date_range_lengths": lengths}, (
+            f"The periods being compared are different lengths ({listed}), so any "
+            "up/down percentage between them includes the extra day(s) rather than a "
+            "real change. Note that a range ending at `today` also counts today, which "
+            "is still in progress. For an equal comparison use yesterday as the end "
+            "(e.g. 28daysAgo..yesterday against 56daysAgo..29daysAgo)." + approx
+        ))
+
+    headers = out.get("dimension_headers")
+    if isinstance(headers, list) and "date" in headers:
+        out = prepend_note({**out}, (
+            "This is 2+ date ranges crossed with a date dimension, so GA4 returns "
+            "every date against every range and fills 0 where the date is outside "
+            "that range. Those zeros mean \"not in this period\", not \"no activity\" "
+            "— averaging over the returned rows lands about half the real daily "
+            "figure. Average over the days that belong to each range, or drop the "
+            "date dimension when you only need the period totals."
+        ))
+    return out
+
+
+# ---- ratios built with a metric expression ----------------------------------
+#
+# _is_non_additive judges by name, which cannot work for a computed metric: the
+# author names it. `{"name": "cvr", "expression": "keyEvents/sessions"}` is a
+# conversion rate and matched none of the name rules, so it came back with no
+# warning at all. Measured live: summing that cvr across nine channels gave
+# 0.2470 against a true overall rate of 0.0220 — off by more than 10x.
+#
+# This is on the documented happy path, not an edge case. analysis-recipes tells
+# the reader to "compute ratios via expression", so following the guide produced
+# exactly the unflagged ratio the rest of this module exists to prevent.
+#
+# The signal here is structural rather than a name guess: an expression that
+# divides yields a ratio, whatever it is called. Addition and subtraction of
+# additive metrics stay additive, so only division counts.
+_DIVIDING_EXPRESSION = _re.compile(r"/")
+
+
+def expression_ratio_metrics(spec):
+    """Names of spec metrics whose expression divides — ratios by construction."""
+    out = []
+    for item in (spec.get("metrics") if isinstance(spec, dict) else None) or []:
+        if not isinstance(item, dict):
+            continue
+        name, expression = item.get("name"), item.get("expression")
+        if isinstance(name, str) and isinstance(expression, str) \
+                and _DIVIDING_EXPRESSION.search(expression):
+            out.append(name)
+    return out
+
+
+def add_expression_ratio_note(result, spec):
+    """Marks computed ratios non-additive, since their names cannot be judged."""
+    if not isinstance(result, dict):
+        return result
+    headers = result.get("metric_headers")
+    if not isinstance(headers, list):
+        return result
+    found = [n for n in expression_ratio_metrics(spec) if n in headers]
+    if not found:
+        return result
+    # Merge rather than replace: shape_report_response may already have listed
+    # metrics it recognised by name, and dropping those would trade one silent
+    # summing error for another.
+    existing = result.get("non_additive_metrics")
+    merged = sorted(set(existing or []) | set(found))
+    return prepend_note(
+        {**result, "non_additive_metrics": merged},
+        f"{', '.join(found)} is computed with a dividing expression, so it is a "
+        "ratio: summing it across rows is meaningless no matter what it is named. "
+        "For an overall figure, run the same expression again with no dimensions "
+        "rather than combining these rows."
     )
 
 
@@ -1077,10 +1500,7 @@ def add_empty_filter_note(result, spec):
         return result
     if not isinstance(spec, dict) or not any(spec.get(k) for k in FILTER_KEYS):
         return result
-    existing = result.get("note")
-    return {**result, "note": (
-        f"{EMPTY_FILTER_NOTE} Also: {existing}" if existing else EMPTY_FILTER_NOTE
-    )}
+    return prepend_note({**result}, EMPTY_FILTER_NOTE)
 
 
 # ---- zero because it was never instrumented ---------------------------------
@@ -1125,16 +1545,31 @@ EVENT_BACKED_METRICS = {
     "itemsCheckedOut": "begin_checkout",
     "itemViewEvents": "view_item",
     "itemsViewed": "view_item",
-    "transactions": "purchase",
+    # Web and app fill these from different events. GA4 counts a transaction for
+    # in_app_purchase and the two app_store_subscription_* events as well as
+    # purchase, so naming only `purchase` would send an app marketer to
+    # instrument the wrong thing. The zero guard means the note only fires when
+    # none of them produced anything, so listing all four costs no false
+    # negatives — it only makes the advice correct when it does fire.
+    "transactions": ("purchase", "in_app_purchase",
+                     "app_store_subscription_convert", "app_store_subscription_renew"),
     "ecommercePurchases": "purchase",
-    "purchaseRevenue": "purchase",
+    "purchaseRevenue": ("purchase", "in_app_purchase",
+                        "app_store_subscription_convert", "app_store_subscription_renew"),
+    "grossPurchaseRevenue": ("purchase", "in_app_purchase",
+                             "app_store_subscription_convert",
+                             "app_store_subscription_renew"),
     "itemRevenue": "purchase",
+    "grossItemRevenue": "purchase",
     "itemsPurchased": "purchase",
     "totalPurchasers": "purchase",
+    # Verified live alongside grossPurchaseRevenue: both return real values on a
+    # property that records purchases, so neither is a metric the API declines.
+    "firstTimePurchasers": "purchase",
 }
 
 
-def add_property_metadata(result, property_id):
+def add_property_metadata(result, property_id, config=None):
     """Fills in currency/timezone from the saved property when the response omits them.
 
     Realtime responses carry no metadata block at all, so without this the
@@ -1148,11 +1583,12 @@ def add_property_metadata(result, property_id):
     Values already present in the response win — those came from the report
     itself and are current, whereas the config is a snapshot from selection time.
     """
-    from ga4_common import load_config
-
     if not isinstance(result, dict):
         return result
-    cfg = load_config() or {}
+    if config is None:                      # direct callers (tests) may omit it
+        from ga4_common import load_config
+        config = load_config() or {}
+    cfg = config
     if str(cfg.get("property_id")) != str(property_id):
         return result
     known = {k: cfg[k] for k in ("currency_code", "time_zone")
@@ -1163,10 +1599,11 @@ def add_property_metadata(result, property_id):
 
 
 def read_collected_events(property_id):
-    """(event names, lookback days) from ga-taxonomy's collected_events.json.
+    """(event names, lookback days, snapshot age in days) from ga-taxonomy's
+    collected_events.json.
 
-    Returns (None, None) whenever the answer would be a guess: no file, corrupt
-    file, or a file describing a *different* property. The property check
+    Returns (None, None, None) whenever the answer would be a guess: no file,
+    corrupt file, or a file describing a *different* property. The property check
     matters — .ga4 can be pointed elsewhere with GA4_DIR, and reporting "this
     event was never collected" from another property's inventory would be a
     confident lie.
@@ -1177,21 +1614,54 @@ def read_collected_events(property_id):
     try:
         data = json.loads((ga4_dir() / "collected_events.json").read_text(encoding="utf-8"))
         if str(data.get("property_id")) != str(property_id):
-            return None, None
+            return None, None, None
         names = {e["name"] for e in data["events"] if isinstance(e, dict) and "name" in e}
     except (OSError, ValueError, KeyError, TypeError):
-        return None, None
-    return (names or None), data.get("days")
+        return None, None, None
+    return (names or None), data.get("days"), _snapshot_age_days(data.get("fetched_at"))
 
 
-def _metric_names(spec):
+def _snapshot_age_days(fetched_at):
+    """Days since the inventory was collected, or None if it cannot be told."""
+    from datetime import datetime, timezone
+
+    if not isinstance(fetched_at, str):
+        return None
+    try:
+        when = datetime.fromisoformat(fetched_at.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - when).days
+
+
+# Past this, the inventory is treated as a snapshot rather than as current fact.
+# The note it feeds says the event has never been recorded "and never will until
+# the site starts sending them" — present tense, and stated with confidence. On a
+# six-month-old snapshot that sentence is a confident lie about a property that
+# may have added the tracking last month, which is precisely the class of error
+# this module exists to prevent. Matches ga-taxonomy's own staleness threshold.
+STALE_INVENTORY_DAYS = 30
+
+
+def _spec_names(value):
+    """Names out of a spec's dimensions/metrics list (str entries or {"name": ...}).
+
+    One rule, one place: this shape was open-coded in three spots, so adding a
+    third accepted notation would have meant finding all three.
+    """
     out = []
-    for item in (spec.get("metrics") if isinstance(spec, dict) else None) or []:
+    for item in value if isinstance(value, (list, tuple)) else []:
         if isinstance(item, str):
             out.append(item)
         elif isinstance(item, dict) and isinstance(item.get("name"), str):
             out.append(item["name"])
     return out
+
+
+def _metric_names(spec):
+    return _spec_names(spec.get("metrics") if isinstance(spec, dict) else None)
 
 
 def _is_all_zero(result, metric):
@@ -1210,6 +1680,11 @@ def _is_all_zero(result, metric):
     return True
 
 
+def _event_tuple(value):
+    """Normalises an EVENT_BACKED_METRICS value to a tuple of event names."""
+    return (value,) if isinstance(value, str) else tuple(value)
+
+
 def add_uninstrumented_metric_note(result, spec, property_id):
     """Explains a zero that comes from missing tracking rather than no activity."""
     if not isinstance(result, dict) or not isinstance(spec, dict):
@@ -1218,27 +1693,49 @@ def add_uninstrumented_metric_note(result, spec, property_id):
               if m in EVENT_BACKED_METRICS}
     if not wanted:
         return result
-    collected, days = read_collected_events(property_id)
+    collected, days, age = read_collected_events(property_id)
     if not collected:
         return result
-    missing = {m: ev for m, ev in wanted.items()
-               if ev not in collected and _is_all_zero(result, m)}
+    # A value may be one event name or a tuple of them (a metric several events
+    # can fill). Only when *none* of them was ever collected is the zero
+    # explained by missing tracking.
+    missing = {m: _event_tuple(ev) for m, ev in wanted.items()
+               if not (set(_event_tuple(ev)) & collected) and _is_all_zero(result, m)}
     if not missing:
         return result
 
-    pairs = ", ".join(f"{m} (needs the {ev} event)" for m, ev in sorted(missing.items()))
+    pairs = ", ".join(
+        f"{m} (needs the {evs[0]} event)" if len(evs) == 1
+        else f"{m} (needs one of: {', '.join(evs)})"
+        for m, evs in sorted(missing.items()))
     window = f"the last {days} days" if days else "the collected history"
-    note = (
-        f"Zero here means not tracked, not zero activity: {pairs}. "
-        f"Those events have never been recorded on this property over {window}, "
-        "so GA4 has nothing to report for these metrics and never will until the "
-        "site starts sending them. Say this is a tracking gap — reporting it as a "
-        "business result (\"no refunds\", \"no promotion views\") would be wrong."
-    )
-    existing = result.get("note")
-    return {**result,
-            "uninstrumented_metrics": dict(sorted(missing.items())),
-            "note": f"{note} Also: {existing}" if existing else note}
+    # A stale inventory still points at the right suspicion — it just cannot
+    # carry the certainty. Hedging beats both alternatives: dropping the note
+    # leaves the zero to be read as a business result, and keeping the confident
+    # wording asserts a present-tense fact from a months-old snapshot.
+    if age is not None and age > STALE_INVENTORY_DAYS:
+        note = (
+            f"This zero may mean not tracked rather than no activity: {pairs}. "
+            f"The event inventory on file is {age} days old and showed no such events "
+            f"over {window}, but tracking added since then would not appear in it. "
+            "Refresh it with the ga-taxonomy skill before calling this a tracking "
+            "gap — and do not report it as a business result until you have."
+        )
+    else:
+        note = (
+            f"Zero here means not tracked, not zero activity: {pairs}. "
+            f"Those events have never been recorded on this property over {window}, "
+            "so GA4 has nothing to report for these metrics and never will until the "
+            "site starts sending them. Say this is a tracking gap — reporting it as a "
+            "business result (\"no refunds\", \"no promotion views\") would be wrong."
+        )
+    # Always a list, never a bare string: a metric can be filled by several
+    # events (a purchase on app arrives as in_app_purchase), and a value that is
+    # sometimes a string and sometimes a list is the kind of shape a reader gets
+    # wrong once and then stops trusting.
+    return prepend_note(
+        {**result, "uninstrumented_metrics": {m: list(evs) for m, evs in sorted(missing.items())}},
+        note)
 
 
 # ---- dimensions GA4 never received a value for -------------------------------
@@ -1351,11 +1848,33 @@ _YYYYMMDD = _re.compile(r"^\d{8}$")
 
 
 def find_missing_dates(result):
-    """Dates absent between the first and last date present, as YYYYMMDD."""
+    """Dates absent between the first and last date present, as YYYYMMDD.
+
+    Nothing is reported for a truncated response. A gap there is the `limit`
+    cutting rows off, not GA4 dropping an all-zero day — and calling it a real
+    zero would tell the marketer a day had no sales when it may have had the
+    month's best. Caught by running this against a limit:5 query, where it
+    confidently listed five days that simply had not been returned.
+
+    The same reasoning covers a response GA4 collapsed into "(other)" or answered
+    from a sample: in both, a date can be absent because the response is
+    incomplete, not because the day was zero. _add_response_metadata has already
+    detected and recorded both, so the check is a read rather than new work.
+    `date` is low-cardinality so collapse is rare — but the note asserts "these
+    are days with a real zero, not missing data", and that sentence has to be
+    earned every time it is said.
+    """
     from datetime import date, timedelta
 
     headers = result.get("dimension_headers")
     rows = result.get("rows")
+    if result.get("truncated"):
+        return []
+    meta = result.get("metadata")
+    if isinstance(meta, dict) and (meta.get("data_loss_from_other_row")
+                                   or meta.get("sampling")
+                                   or meta.get("subject_to_thresholding")):
+        return []
     if not isinstance(headers, list) or "date" not in headers:
         return []
     if not isinstance(rows, list) or len(rows) < 2:
@@ -1393,10 +1912,124 @@ def add_missing_date_note(result):
         "the returned rows alone divides by too few days and comes out high, and "
         "a trend that joins the surrounding days hides the zero entirely."
     )
-    existing = result.get("note")
-    return {**result,
-            "missing_dates": missing,
-            "note": f"{note} Also: {existing}" if existing else note}
+    return prepend_note({**result, "missing_dates": missing}, note)
+
+
+# GA4's own standard reports end their default range at yesterday, and for the
+# same reason this module warns about elsewhere: data processing runs 24-48
+# hours behind, so a range ending at `today` reports a partial day as if it were
+# a whole one. Owned here rather than restated in each report script — the three
+# copies carried an identical six-line comment, and a default-period policy that
+# lives in three files gets changed in two.
+DEFAULT_RANGE = {"start_date": "7daysAgo", "end_date": "yesterday"}
+
+
+# ---- note pipeline -----------------------------------------------------------
+#
+# The order below IS the priority rule. It used to live in a prose comment above
+# run_cli that enumerated the producers and stated which outranked which — and
+# that comment went stale twice, at one point describing eight producers when
+# there were fourteen. Worse, the comment and the code disagreed: it declared
+# that the empty-filter note "goes FIRST when another note is already present",
+# while run_cli applied that helper first, which — because prepend_note puts the
+# newest note at the top — buried it under every later note. A rule that only a
+# comment enforces is a rule that drifts away from the code it describes.
+#
+# Read this list bottom-up to get the note order a marketer sees: the LAST entry
+# applied ends up at the TOP. Entries are therefore listed in ascending priority.
+#
+# The ranking principle: a note that changes what the number *means* outranks a
+# note about how to *read* a number that is real.
+#   - uninstrumented metric -> the figure is not a measurement at all
+#   - empty filter          -> this zero may be an artifact of the filter
+#   - missing dates / unset -> the rows present are real but incomplete
+#   - ratio / period shape  -> the number is real, the arithmetic misleads
+#   - unsettled data        -> the number is real and will simply firm up
+# Every producer takes the same four arguments, including the ones that ignore
+# some of them. The uniform signature is what lets decorate_result treat the
+# tuple as data; a producer needing something extra is a signal to widen this
+# contract rather than to special-case one entry.
+#
+# `cfg` is passed in rather than read here. An earlier version had the funnel
+# entry call load_config() directly, which raised NameError on every run —
+# load_config is imported *inside* run_cli, not at module scope — and
+# decorate_result's own `except Exception: continue` swallowed it, so the
+# retention warning silently never fired. The unit tests called the helper
+# directly and stayed green. Passing config down removes the whole class of
+# problem and drops a duplicate read of config.json.
+_NOTE_PIPELINE = (
+    ("unsettled", lambda r, spec, pid, cfg: add_unsettled_data_note(r, spec)),
+    ("period_comparison", lambda r, spec, pid, cfg: add_period_comparison_notes(r, spec)),
+    ("expression_ratio", lambda r, spec, pid, cfg: add_expression_ratio_note(r, spec)),
+    # Funnel-only: retention limits funnels and explorations, not standard
+    # reports. Reads the property's setting from config, which ga-auth stores at
+    # selection time; the helper is a no-op on non-funnel responses.
+    ("funnel_retention", lambda r, spec, pid, cfg: add_funnel_retention_note(
+        r, spec, cfg.get("event_data_retention_months"))),
+    ("missing_dates", lambda r, spec, pid, cfg: add_missing_date_note(r)),
+    ("unset_dimensions", lambda r, spec, pid, cfg: add_unset_dimension_note(r)),
+    ("empty_filter", lambda r, spec, pid, cfg: add_empty_filter_note(r, spec)),
+    ("uninstrumented", lambda r, spec, pid, cfg: add_uninstrumented_metric_note(r, spec, pid)),
+)
+
+
+def decorate_result(result, spec, property_id, config=None):
+    """Attach every applicable note, in priority order, without risking the report.
+
+    Each producer is isolated. Previously they all ran inside run_cli's single
+    try block alongside the API call itself, so an exception in any one of them
+    was caught by the handler for *the API call* and reported through
+    format_api_error — turning a query whose data came back fine into a failure
+    whose hint told the marketer to go check their authentication. A note is
+    supplementary; losing one must never cost the report it annotates, and must
+    never invent a cause that was not there.
+    """
+    if not isinstance(result, dict):
+        return result
+    if config is None:                      # direct callers (tests) may omit it
+        from ga4_common import load_config
+        config = load_config() or {}
+    # Property metadata is not a note — it labels the figures with the currency
+    # and timezone, which realtime responses carry nowhere else. Applied before
+    # the notes so an unlabelled revenue figure never reaches the output.
+    try:
+        result = add_property_metadata(result, property_id, config)
+    except Exception:  # noqa: BLE001 - annotation must not cost the report
+        pass
+    for _name, producer in _NOTE_PIPELINE:
+        try:
+            out = producer(result, spec, property_id, config)
+        except Exception:  # noqa: BLE001 - see docstring
+            continue
+        if isinstance(out, dict):
+            result = out
+    return result
+
+
+def no_property_error():
+    """The {"ok": false} payload for "no property is configured".
+
+    Shared because ga4_metadata.py answers the same situation and drifted: it
+    still said "connect a GA4 property first" long after run_cli learned to name
+    the folder it searched. Two qualities of answer to one question, in one
+    skill, and nothing could notice.
+    """
+    from ga4_common import ga4_dir
+
+    return {
+        "ok": False,
+        "error": "No property_id found",
+        # Say which folder was searched. .ga4 is resolved against the current
+        # working directory, so an already-connected user who runs this from a
+        # subdirectory lands here — and "connect a property first" would send
+        # them to redo a setup that is already done.
+        "hint": (
+            f"Looked in {ga4_dir()}. If you have not connected yet, do that "
+            "with the ga-auth skill. If you already have, you are running "
+            "from the wrong folder: change to the project directory, or set "
+            "GA4_DIR to point at the existing .ga4."
+        ),
+    }
 
 
 # ---- shared CLI helper -------------------------------------------------------
@@ -1423,7 +2056,7 @@ def run_cli(runner, description, argv=None, diagnose_compatibility=False):
     import sys
     from pathlib import Path
 
-    from ga4_common import format_api_error, ga4_dir, load_config
+    from ga4_common import format_api_error, load_config
 
     ap = argparse.ArgumentParser(description=description)
     ap.add_argument("--property")
@@ -1445,22 +2078,12 @@ def run_cli(runner, description, argv=None, diagnose_compatibility=False):
         }, ensure_ascii=False))
         sys.exit(1)
 
-    pid = args.property or (load_config() or {}).get("property_id")
+    # Read once and pass down: decorate_result and add_property_metadata used to
+    # each re-read this file, and the funnel branch tried a third time.
+    cfg = load_config() or {}
+    pid = args.property or cfg.get("property_id")
     if not pid:
-        print(json.dumps({
-            "ok": False,
-            "error": "No property_id found",
-            # Say which folder was searched. .ga4 is resolved against the current
-            # working directory, so an already-connected user who runs this from
-            # a subdirectory lands here — and "connect a property first" would
-            # send them to redo a setup that is already done.
-            "hint": (
-                f"Looked in {ga4_dir()}. If you have not connected yet, do that "
-                "with the ga-auth skill. If you already have, you are running "
-                "from the wrong folder: change to the project directory, or set "
-                "GA4_DIR to point at the existing .ga4."
-            ),
-        }, ensure_ascii=False))
+        print(json.dumps(no_property_error(), ensure_ascii=False))
         sys.exit(1)
     try:
         result = runner(pid, spec)
@@ -1470,17 +2093,7 @@ def run_cli(runner, description, argv=None, diagnose_compatibility=False):
         # original dict is not mutated (the caller may reuse the runner's
         # return value).
         if isinstance(result, dict):
-            result = add_empty_filter_note(result, spec)
-            # Applied last so it leads the note: "this metric is not tracked at
-            # all" changes what the number means, which outranks advice about
-            # how to read a number that is real.
-            result = add_property_metadata(result, pid)
-            result = add_unset_dimension_note(result)
-            result = add_missing_date_note(result)
-            # Applied last so it leads the note: "this metric is not tracked at
-            # all" changes what the number means, which outranks advice about
-            # how to read a number that is real.
-            result = add_uninstrumented_metric_note(result, spec, pid)
+            result = decorate_result(result, spec, pid, cfg)
             result = {**result, "request": {"property_id": pid, "spec": spec}}
         print(json.dumps(result, ensure_ascii=False, indent=2))
     except Exception as e:  # noqa: BLE001 - CLI converts this into a friendly JSON error

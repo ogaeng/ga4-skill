@@ -8,7 +8,7 @@ Funnel (conversion/drop-off) report. Extended JSON spec (stdin or --input):
     {"name": "Purchase", "event_name": "purchase"}
   ],
   "is_open_funnel": false,
-  "date_ranges": [{"start_date": "28daysAgo", "end_date": "today"}],
+  "date_ranges": [{"start_date": "28daysAgo", "end_date": "yesterday"}],
   "funnel_visualization_type": "STANDARD_FUNNEL",   // or TRENDED_FUNNEL
   "funnel_breakdown": {"dimension": "deviceCategory", "limit": 5},
   "limit": 250
@@ -21,6 +21,8 @@ runFunnelReport is v1alpha, so it uses AlphaAnalyticsDataClient (get_alpha_data_
 """
 from ga4_common import get_alpha_data_client
 from ga4_reporting import (
+    DEFAULT_RANGE,
+    DIMENSION_LEAF_KEYS,
     as_bool,
     build_date_ranges,
     filter_value,
@@ -30,7 +32,6 @@ from ga4_reporting import (
     shape_funnel_response,
 )
 
-DEFAULT_RANGE = {"start_date": "7daysAgo", "end_date": "today"}
 VIZ_TYPES = ("STANDARD_FUNNEL", "TRENDED_FUNNEL")
 
 # Keys the funnel_breakdown object actually reads.
@@ -41,7 +42,10 @@ FUNNEL_BREAKDOWN_KEYS = {"dimension", "limit"}
 # (which also carries "name" and the timing options) to the same two
 # functions, and STEP_KEYS already covers that path. Only the nested
 # full-control path lacked a check.
-FUNNEL_FIELD_LEAF_KEYS = {"field", "value", "in_list", "match_type", "case_sensitive"}
+# Same set as ga4_reporting.DIMENSION_LEAF_KEYS, imported rather than restated:
+# the point of this change was to reject unknown filter-leaf keys, and two copies
+# of the accepted-key list is how the next accepted key gets added to only one.
+FUNNEL_FIELD_LEAF_KEYS = DIMENSION_LEAF_KEYS
 FUNNEL_EVENT_LEAF_KEYS = {"event_name"}
 
 # Keys _step actually reads, for the per-step unknown-key check. The three

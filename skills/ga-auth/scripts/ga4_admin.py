@@ -39,19 +39,55 @@ def list_properties(client=None):
 # realtime response has no metadata block at all. Fetching them once at property
 # selection means every skill knows the currency **before** running a query
 # rather than discovering it in the output.
+# Months per retention setting. Google's own wording is in months, and the enum
+# carries nothing numeric, so the mapping has to live somewhere.
+RETENTION_MONTHS = {
+    "TWO_MONTHS": 2,
+    "FOURTEEN_MONTHS": 14,
+    "TWENTY_SIX_MONTHS": 26,     # 360 only
+    "THIRTY_EIGHT_MONTHS": 38,   # 360 only
+    "FIFTY_MONTHS": 50,          # 360 only
+}
+
+
 def get_property(property_id, client=None):
-    """Full property record: currency, timezone, name, account."""
-    from google.analytics.admin_v1beta.types import GetPropertyRequest
+    """Full property record: currency, timezone, name, account, data retention.
+
+    Retention is fetched because it silently changes what a **funnel** can
+    answer. Google states the setting "does not affect standard aggregated
+    reports ... only explorations and funnel reports"
+    (support.google.com/analytics/answer/7667196, checked 2026-07-22) — and the
+    Data API's runFunnelReport is a funnel report. Measured on a live property
+    set to 14 months: a January-2025 funnel came back with zero rows and no
+    error, while runReport over the identical period returned 783 add_to_cart
+    and 136 purchase events.
+    """
+    from google.analytics.admin_v1beta.types import (
+        GetDataRetentionSettingsRequest,
+        GetPropertyRequest,
+    )
 
     client = client or get_admin_client()
     prop = client.get_property(GetPropertyRequest(name=f"properties/{property_id}"))
-    return {
+    out = {
         "property_id": str(property_id),
         "property_name": prop.display_name,
         "account": prop.account,
         "currency_code": prop.currency_code,
         "time_zone": prop.time_zone,
     }
+    # A separate call, and one the token may not be allowed to make. Losing it
+    # must not cost the rest of the record — the currency and timezone above
+    # matter on every query, retention only on funnels.
+    try:
+        settings = client.get_data_retention_settings(GetDataRetentionSettingsRequest(
+            name=f"properties/{property_id}/dataRetentionSettings"))
+        name = settings.event_data_retention.name
+        out["event_data_retention"] = name
+        out["event_data_retention_months"] = RETENTION_MONTHS.get(name)
+    except Exception:  # noqa: BLE001 - optional enrichment, never fatal
+        pass
+    return out
 
 
 def main(argv=None):

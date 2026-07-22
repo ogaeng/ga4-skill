@@ -41,6 +41,12 @@ The audience is **non-technical marketers**. Follow these rules:
   slightly — the alias dictionary auto-recognizes them.** If auto-recognition is ambiguous,
   the parser emits `needs_mapping`; map the columns with `--map "original-header=canonical-field,..."`
   and re-run to correct it (this is a mapping fix, not a rejection).
+- **A mapping only has to be given once.** It is stored with the taxonomy, so re-syncing the
+  same sheet later needs no `--map` at all — just re-run with the source. The response says
+  `reused_column_map` when that happened. This only applies to the **same source**: a mapping
+  describes one sheet's headers, and reusing it across sheets would map the wrong columns
+  without erroring. A taxonomy saved before this existed has no stored mapping, so pass
+  `--map` once more and it will be remembered from then on. `--sheet` is remembered the same way.
 
 ## Interpreter Rules
 - `taxonomy_diff.py`, `taxonomy_draft.py`, `taxonomy_restore.py`: system `python3` (stdlib)
@@ -110,6 +116,28 @@ needed to read the taxonomy sheet"), re-check, then proceed. Don't ask the marke
        stated" and suggests adding a scope column the user already has, which reads as the tool
        being broken.
      - `case_only_duplicate_events`: see below.
+     - a shared/common block warning: parameters under a "공통 매개변수"-style category that
+       were attached to an event instead of kept separate. **A common block only stays
+       separate when it sits above the first event** — below or between events it silently
+       becomes that event's parameters, and analysis then thinks only that one event carries
+       them. Have the author move the block above the first event and re-parse.
+     - an unscoped items-array field warning: parameters named `item_id`/`item_name`/
+       `price`/`quantity` and the like, with the scope column left blank. A blank scope
+       defaults to **event**, and for these names that flips the answer rather than nudging
+       it — on one real sheet the same `item_id` resolved to `itemId (standard, item scope)`
+       where the scope was filled in and to `customEvent:item_id` where it was blank, and
+       those are genuinely different values. Ask the author to fill in `item`, unless the
+       event really is non-ecommerce and the parameter really is event-level.
+     - a GA4 collection-limit warning: the taxonomy plans more than GA4 will collect.
+       **Nothing fails at parse time — it fails months later in production, quietly.** The
+       25-event-parameter one is the expensive case: Google's wording is that Analytics
+       "doesn't log events" over the limit, so the **whole event disappears**, not just the
+       surplus parameters. Work it out with the author before the sheet goes to developers.
+     - a registry-staleness warning: the custom-definition snapshot behind every
+       `Not registered — cannot query` label is old or undated. Re-fetch with
+       `custom_dims.py fetch` and re-parse **before** telling the user anything needs
+       registering — otherwise you send them to register what they already have, or
+       hand them a name that was deleted and will 400 at query time.
    - **If `case_only_duplicate_events` is present, ask the user before moving
      on.** Two event names differing only by case (e.g. `Purchase` vs `purchase`) were kept as
      separate events, and their parameters were split between them. GA4 sends one exact name,
@@ -152,8 +180,12 @@ needed to read the taxonomy sheet"), re-check, then proceed. Don't ask the marke
    ```bash
    python3 {SKILLS_DIR}/ga-taxonomy/scripts/taxonomy_draft.py
    ```
-   Creates `.ga4/taxonomy_draft.csv`. Auto-collected events have their description filled
-   in; custom events get `(Uncategorized)` and blanks.
+   Creates `.ga4/taxonomy_draft.csv`, with each event sorted into one of three categories:
+   `Auto-collected` (GA4 sends it; nothing to document), `Recommended` (Google defines what
+   the name means, so the description is filled in — `purchase`, `add_to_cart`, `refund`
+   and the rest of the ecommerce set), and `(Uncategorized)` with blanks for names only this
+   business knows. A filled-in `Recommended` description says what the name *should* mean,
+   not that the site sends it correctly — that is still the author's to confirm.
 3. Have the marketer refine the draft's categories, descriptions, and parameters, then
    parse the finished version as a proper taxonomy via Scenario A.
 
@@ -230,8 +262,18 @@ needed to read the taxonomy sheet"), re-check, then proceed. Don't ask the marke
      measurement). Items like `source`/`medium`/`campaign`, which merely share a name but
      come from a different source, are deliberately excluded — see the comments in
      `param_naming.py`.
+   - `reserved_not_registerable`: GA4 **refuses** this name as a custom definition, so this
+     is *not* a registration request to make — it can never be queried through the Data API
+     under this name. Do not route it to the `defined_not_registered` advice above; telling
+     the marketer to register it sends them to an Admin screen that will reject the name,
+     which is the exact wrong answer this classification exists to prevent. Say the name is
+     reserved and, where the `note` names a standard equivalent, point at that instead.
+     Reserved names are common in real taxonomies (`user_id`, `session_id`, anything with a
+     `google_`/`ga_`/`firebase_` prefix), so expect to hit this.
    - `defined_and_registered`: Normal. `api_names` (an array — a metric can have more than
-     one aggregation variant) holds the actual queryable names.
+     one aggregation variant) holds the actual queryable names. If a `note` says a standard
+     equivalent exists, prefer that name — it needs no registration and stays queryable if
+     the custom definition is ever removed.
    - `registered_not_defined`: A separate top-level list under the section
      (`parameters`/`user_properties`) — registered but absent from the taxonomy -> a
      candidate to add to the taxonomy.
@@ -256,7 +298,12 @@ needed to read the taxonomy sheet"), re-check, then proceed. Don't ask the marke
   - `taxonomy.md`: a human-readable taxonomy summary. Its parameter table has a **query
     name** column (`method (standard)` / `customEvent:author` / `customEvent:stay_time
     (metric)` / `Not registered — cannot query`) so ga-use doesn't query with the wrong
-    name.
+    name. Two labels carry advice rather than a name, and they mean different things:
+    `Reserved name — cannot be registered or queried` means GA4 will reject the name, so
+    **do not** send the marketer to Admin -> Custom Definitions; `customEvent:x — prefer
+    standard Y` means the parameter is registered but a standard dimension already answers
+    it, so quote Y (no registration to maintain, and it survives the custom definition
+    being removed).
     Shows `(Needs confirmation)` if `custom_definitions.json` is missing — fetching it with
     `custom_dims.py fetch` alone does not update an already-generated `taxonomy.md` (only
     `parse_taxonomy.py` regenerates its contents; `taxonomy_restore.py` merely restores an

@@ -9,6 +9,7 @@ process itself uses only the standard library.
 """
 import json
 import subprocess
+import sys
 
 from ga4_common import (
     ga4_dir,
@@ -205,7 +206,7 @@ def _dir_hint(d) -> str:
 def build_status() -> dict:
     cfg = load_config() or {}
     d = ga4_dir()
-    venv_python = d / "venv" / "bin" / "python"
+    venv_python = _venv_dir() / "bin" / "python"
     status = {
         "ga4_dir": str(d),
         "ga4_dir_present": d.is_dir(),
@@ -222,7 +223,26 @@ def build_status() -> dict:
 
 
 def main():
-    print(json.dumps(build_status(), ensure_ascii=False, indent=2))
+    # Same shape as ga4/scripts/ga_journey.py's main, which already had this:
+    # these two are the pair of read-only status scripts, and only one of them
+    # honoured the "always one clean JSON blob" contract. Path.cwd() raises if
+    # the working directory has been deleted, which is exactly the kind of
+    # environment problem a status check is run to diagnose.
+    try:
+        print(json.dumps(build_status(), ensure_ascii=False, indent=2))
+    except Exception as exc:  # Emit unexpected errors under the same JSON contract too.
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": str(exc),
+                    "hint": "Check access permissions on the .ga4 directory.",
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        sys.exit(1)
 
 
 if __name__ == "__main__":

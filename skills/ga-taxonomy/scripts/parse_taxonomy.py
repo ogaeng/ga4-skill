@@ -12,10 +12,11 @@ import csv
 import json
 import re
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from ga4_common import (
+    custom_definitions_path,
     format_api_error,
     ga4_dir,
     taxonomy_json_path,
@@ -189,11 +190,44 @@ def normalize_scope(text):
     return _SCOPE_WORDS.get(str(text).strip().lower())
 
 
+# Words a sheet uses to head a block of parameters shared by every event. Used
+# only to *warn*, never to decide: attribution stays positional, exactly as the
+# comment in build_events describes.
+_COMMON_CATEGORY_WORDS = ("공통", "common", "global", "전역")
+
+# Nouns that may trail the word above without changing the meaning of the
+# heading, so "공통 매개변수" and "Common Parameters" both read as the block
+# header they are.
+_COMMON_CATEGORY_NOUNS = ("매개변수", "파라미터", "속성", "parameters", "parameter",
+                          "params", "param", "attributes", "attribute", "fields", "field")
+
+
+def _looks_common(category):
+    """True when the category *is* a common-parameter heading.
+
+    Substring matching was too loose to warn on: "Global Navigation", "Common
+    Actions" and "GlobalHeader" are ordinary category names on a real sheet, and
+    every one of them matched. The warning it feeds is a long instruction to
+    move the block above the first event and re-parse, emitted once per
+    parameter in the category — noisy enough that the author stops reading it,
+    which costs the real case. So require the heading to reduce to the word
+    itself once the generic trailing noun is removed.
+    """
+    text = str(category or "").strip().lower()
+    if not text:
+        return False
+    for noun in _COMMON_CATEGORY_NOUNS:
+        text = text.replace(noun, " ")
+    text = " ".join(text.replace("_", " ").replace("-", " ").split())
+    return text in _COMMON_CATEGORY_WORDS
+
+
 def build_events(data_rows, mapping):
     events = []
     index = {}
     last_category = ""
     common_parameters = []
+    absorbed_common = []
     for row in data_rows:
         category = _cell(row, mapping.get("category"))
         if category:
@@ -262,6 +296,14 @@ def build_events(data_rows, mapping):
                 param["scope_raw"] = pscope
             if prefix_scope and column_scope and column_scope != prefix_scope:
                 param["scope_conflict"] = column_scope
+            # A category naming this block "common" while it is being attached
+            # to an event. Position still decides — changing that would rewrite
+            # how every existing sheet parses — but the mismatch is worth saying
+            # out loud, because the absorption is otherwise silent and the
+            # result looks like a normal event parameter.
+            if target is not None and _looks_common(category):
+                absorbed_common.append((target.get("ga4_name") or target.get("label"),
+                                        base_name))
             if target is None:
                 # No event to attach to yet -> a common parameter that doesn't
                 # belong to any specific event. The sheet doesn't say which event
@@ -273,7 +315,7 @@ def build_events(data_rows, mapping):
                 common_parameters.append(param)
             else:
                 target["parameters"].append(param)
-    return events, common_parameters
+    return events, common_parameters, absorbed_common
 
 
 def find_case_only_duplicate_events(events):
@@ -344,6 +386,171 @@ def find_header_row(rows, overrides=None):
         if score > best_score:
             best_idx, best_score = idx, score
     return best_idx if best_score > 0 else 0
+
+
+# GA4 collection limits for standard properties, from
+# support.google.com/analytics/answer/9267744 (checked 2026-07-22). A taxonomy
+# is a *plan*: nothing here fails at parse time, it fails months later in
+# production, quietly. The severities differ and the wording follows Google's:
+#
+#   >25 event-scoped parameters   Analytics "doesn't log events" that exceed it
+#                                 — the whole event disappears, not just the
+#                                 extra parameters. This is the expensive one.
+#   >27 custom item parameters    per ecommerce event
+#   name >40 / >24 chars          the parameter/property "is not processed"
+#   >25 user properties           the ones past 25 "are not logged"
+#
+# Only the unambiguous counts are checked. Value-length limits (100 chars, with
+# per-field exceptions) are about the data a site sends at runtime, which a
+# taxonomy's "example value" column does not reliably represent — flagging on
+# an example would be a guess about production.
+GA4_MAX_EVENT_PARAMS = 25
+GA4_MAX_CUSTOM_ITEM_PARAMS = 27
+GA4_MAX_PARAM_NAME_CHARS = 40
+GA4_MAX_USER_PROPERTIES = 25
+GA4_MAX_USER_PROPERTY_NAME_CHARS = 24
+GA4_LIMITS_DOC = "support.google.com/analytics/answer/9267744"
+
+
+def _is_standard_item_field(name):
+    import param_naming
+
+    return (name in param_naming.ITEM_STANDARD_DIMENSIONS
+            or name in param_naming.ITEM_STANDARD_METRICS)
+
+
+def find_limit_violations(events, user_properties=None, common_parameters=None):
+    """Places the taxonomy plans more than GA4 will collect. Returns warning strings.
+
+    common_parameters count toward every event's budget, because that is what
+    "common" means — they ride along on each event GA4 receives. Leaving them out
+    was not a rounding error: a sheet with a common block is the structure most
+    likely to cross the 25-parameter limit without any single event looking large,
+    and this check exists precisely because crossing it drops the **whole event**.
+    """
+    out = []
+    common = [p for p in (common_parameters or []) if isinstance(p, dict)]
+    common_event_scoped = [p for p in common if (p.get("scope") or "event") == "event"]
+    for event in events or []:
+        if not isinstance(event, dict):
+            continue
+        name = event.get("ga4_name") or event.get("label") or "(unnamed)"
+        params = [p for p in (event.get("parameters") or []) if isinstance(p, dict)]
+        # An unstated scope defaults to event scope, matching how the rest of
+        # this module treats it.
+        event_scoped = [p for p in params if (p.get("scope") or "event") == "event"]
+        total_event_scoped = len(event_scoped) + len(common_event_scoped)
+        if total_event_scoped > GA4_MAX_EVENT_PARAMS:
+            detail = (
+                f"{len(event_scoped)} of its own plus {len(common_event_scoped)} common"
+                if common_event_scoped else f"{total_event_scoped}"
+            )
+            out.append(
+                f"Event '{name}' carries {total_event_scoped} event-scoped parameters "
+                f"({detail}), over GA4's "
+                f"limit of {GA4_MAX_EVENT_PARAMS}. Analytics does not log an event that exceeds it — "
+                f"the whole event goes missing, not just the extra parameters ({GA4_LIMITS_DOC}). "
+                "Cut it down before this ships."
+            )
+        custom_item = [p for p in params
+                       if p.get("scope") == "item"
+                       and not _is_standard_item_field(p.get("name"))]
+        if len(custom_item) > GA4_MAX_CUSTOM_ITEM_PARAMS:
+            out.append(
+                f"Event '{name}' defines {len(custom_item)} custom item-scoped parameters, over "
+                f"GA4's limit of {GA4_MAX_CUSTOM_ITEM_PARAMS} per ecommerce event "
+                f"({GA4_LIMITS_DOC}). Standard item fields such as item_id/item_name do not "
+                "count toward it; these are the custom ones."
+            )
+        for p in params:
+            pname = p.get("name") or ""
+            if len(pname) > GA4_MAX_PARAM_NAME_CHARS:
+                out.append(
+                    f"Parameter '{pname}' on '{name}' is {len(pname)} characters, over GA4's "
+                    f"{GA4_MAX_PARAM_NAME_CHARS}-character parameter-name limit — it is not "
+                    f"processed at all ({GA4_LIMITS_DOC})."
+                )
+    # The 40-character name limit applies to common parameters too — they are
+    # ordinary event parameters, they just appear once in the sheet.
+    for p in common:
+        pname = p.get("name") or ""
+        if len(pname) > GA4_MAX_PARAM_NAME_CHARS:
+            out.append(
+                f"Common parameter '{pname}' is {len(pname)} characters, over GA4's "
+                f"{GA4_MAX_PARAM_NAME_CHARS}-character parameter-name limit — it is not "
+                f"processed at all, on every event that carries it ({GA4_LIMITS_DOC})."
+            )
+    props = [u for u in (user_properties or []) if isinstance(u, dict)]
+    if len(props) > GA4_MAX_USER_PROPERTIES:
+        out.append(
+            f"The taxonomy defines {len(props)} user properties, over GA4's limit of "
+            f"{GA4_MAX_USER_PROPERTIES} per property. The ones past the limit are not logged "
+            f"({GA4_LIMITS_DOC})."
+        )
+    for u in props:
+        uname = u.get("name") or ""
+        if len(uname) > GA4_MAX_USER_PROPERTY_NAME_CHARS:
+            out.append(
+                f"User property '{uname}' is {len(uname)} characters, over GA4's "
+                f"{GA4_MAX_USER_PROPERTY_NAME_CHARS}-character limit for user property names — "
+                f"it is not processed ({GA4_LIMITS_DOC})."
+            )
+    return out
+
+
+def find_unscoped_item_fields(events, common_parameters=None):
+    """items-array field names left without a scope. Returns [(event, [names]), ...].
+
+    common_parameters are reported under the label "(common parameters)" — they
+    are not attached to one event, and naming a single event would send the
+    marketer to fix the wrong row of the sheet.
+
+    The sibling of find_unrecognized_scopes: there the scope column held a word
+    the parser could not read, here it is blank for a name that plainly implies
+    one. A blank scope defaults to event, and for these names that flips the
+    answer completely.
+
+    Measured on a live taxonomy, where the same sheet scoped some ecommerce
+    events and not others:
+
+      view_item     item_id  ->  itemId (standard, item scope)
+      add_to_cart   item_id  ->  customEvent:item_id
+      view_item     price    ->  itemRevenue (aggregate metric, item scope)
+      add_to_cart   price    ->  Not registered - cannot query
+
+    Those are not two spellings of one answer. As the comment block in
+    param_naming spells out, a bare `item_name` sent as a direct event parameter
+    is a different value from itemName in the items array — so analysis reads a
+    different number, or none at all.
+
+    Reported, never corrected. `price` and `quantity` can legitimately be
+    event-scoped parameters on a non-ecommerce event, and silently rewriting the
+    author's sheet would replace a visible gap with an invisible assumption.
+    """
+    import param_naming
+
+    item_fields = set(param_naming.ITEM_STANDARD_DIMENSIONS) | set(
+        param_naming.ITEM_STANDARD_METRICS)
+    out = []
+    for event in events or []:
+        if not isinstance(event, dict):
+            continue
+        names = [
+            p.get("name") for p in (event.get("parameters") or [])
+            if isinstance(p, dict)
+            and p.get("name") in item_fields
+            and not p.get("scope")
+        ]
+        if names:
+            out.append((event.get("ga4_name") or event.get("label") or "(unnamed)",
+                        sorted(set(names))))
+    common_names = [
+        p.get("name") for p in (common_parameters or [])
+        if isinstance(p, dict) and p.get("name") in item_fields and not p.get("scope")
+    ]
+    if common_names:
+        out.append(("(common parameters)", sorted(set(common_names))))
+    return out
 
 
 def find_unrecognized_scopes(events, common_parameters=None):
@@ -498,6 +705,7 @@ def build_from_sheets(sheets: dict, overrides=None, sheet_name=None) -> dict:
         )
         raise err
     events, common_parameters, user_properties, unresolved = [], [], [], []
+    absorbed_common = []
     event_sheets = []
     event_unmapped, event_mapping = [], []
     found_event_sheet = False
@@ -521,9 +729,10 @@ def build_from_sheets(sheets: dict, overrides=None, sheet_name=None) -> dict:
             event_sheets.append(name)
             event_unmapped.extend(e_unmapped)
             event_mapping.extend(k for k in emap if k not in event_mapping)
-            evs, commons = build_events(data_rows, emap)
+            evs, commons, absorbed = build_events(data_rows, emap)
             events.extend(evs)
             common_parameters.extend(commons)
+            absorbed_common.extend(absorbed)
         if is_up:
             user_properties.extend(build_user_properties(data_rows, umap))
         if not is_event and not is_up:
@@ -541,6 +750,7 @@ def build_from_sheets(sheets: dict, overrides=None, sheet_name=None) -> dict:
     return {
         "events": events,
         "common_parameters": common_parameters,
+        "absorbed_common": absorbed_common,
         "user_properties": _dedupe_by_name(user_properties),
         "found_event_sheet": found_event_sheet,
         "unresolved": unresolved,
@@ -598,9 +808,52 @@ def _md_cell(value) -> str:
 QUERY_NAME_UNKNOWN = "Needs confirmation"
 
 
+# Same threshold taxonomy_diff uses for the collected-events cache. Both files
+# are snapshots of live GA4 state, so they go stale the same way.
+STALE_REGISTRY_DAYS = 7
+
+
+def _registry_freshness_warning(registry):
+    """Warns when the custom-definition snapshot is too old to trust, or undated.
+
+    This registry decides what every Query Name in taxonomy.md says. A parameter
+    registered in GA4 after the snapshot still reads "Not registered — cannot
+    query", which sends the marketer to register something they already have;
+    one deleted since still reads as registered, and the query 400s later.
+    Neither is visible from taxonomy.md itself.
+
+    collected_events.json has carried a timestamp and a staleness hint for a
+    while; this file was written without one, so the same failure had no way of
+    being noticed. Silence when the registry is simply absent — the Query Name
+    already says "Needs confirmation" in that case, which is the honest answer.
+    """
+
+    if not isinstance(registry, dict):
+        return None
+    fetched = registry.get("fetched_at")
+    if not fetched:
+        return ("The custom-definition registry has no collection timestamp (older format), "
+                "so there is no way to tell how far behind GA4 it is. Every "
+                "\"Not registered — cannot query\" in taxonomy.md rests on it. "
+                "Re-fetch with custom_dims.py fetch and re-parse.")
+    try:
+        when = datetime.fromisoformat(str(fetched))
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    age = (datetime.now(timezone.utc) - when).days
+    if age < STALE_REGISTRY_DAYS:
+        return None
+    return (f"The custom-definition registry is {age} day(s) old. Anything registered in GA4 "
+            "since then still reads \"Not registered — cannot query\" here, and anything "
+            "deleted since then still reads as registered. Re-fetch with "
+            "custom_dims.py fetch and re-parse before acting on those labels.")
+
+
 def _load_registry():
     """Reads custom_definitions.json if present. Returns None if missing or corrupt."""
-    path = ga4_dir() / "custom_definitions.json"
+    path = custom_definitions_path()
     if not path.exists():
         return None
     try:
@@ -621,7 +874,15 @@ def query_name(name, scope, registry):
     if info["api_names"]:
         label = info["api_names"][0]
         if info["kind"] == "metric":
-            return f"{label} (metric)"
+            label = f"{label} (metric)"
+        # A standard field exists for something registered as a custom
+        # definition. Naming it here is the only place a reader would find out:
+        # the custom dimension holds no data from before it was registered, so
+        # querying through it silently drops earlier periods that the standard
+        # field covers in full.
+        alternative = info.get("standard_dimension") or info.get("standard_metric")
+        if alternative:
+            return f"{label} — prefer standard {alternative}"
         return label
     if info.get("standard_dimension"):
         # A standard dimension is used as-is, without the customEvent: prefix —
@@ -629,14 +890,49 @@ def query_name(name, scope, registry):
         suffix = ", item scope" if scope == "item" else ""
         return f"{info['standard_dimension']} (standard{suffix})"
     if info.get("standard_metric"):
-        # No equivalent dimension exists — only an aggregate over the items
-        # array. Naming it plainly keeps ga-use from querying a raw per-item
-        # value that cannot be returned.
-        return f"{info['standard_metric']} (aggregate metric, item scope)"
+        # No equivalent dimension exists — only an aggregate. Naming it plainly
+        # keeps ga-use from querying a raw per-event/per-item value that cannot
+        # be returned.
+        #
+        # The scope is derived, not hardcoded. It used to read "item scope"
+        # unconditionally, which was true while item metrics were the only kind;
+        # adding the event-scope ones (value/shipping/tax) made it print
+        # "eventValue (aggregate metric, item scope)" — a label that sends the
+        # reader looking for an items-array field that does not exist.
+        suffix = ", item scope" if scope == "item" else ", event scope"
+        return f"{info['standard_metric']} (aggregate metric{suffix})"
+    # Reserved before the registry check: this verdict does not depend on what is
+    # registered today, and without it the label reads "Not registered — cannot
+    # query", which invites a registration request GA4 will reject.
+    if info["classification"] == "reserved_not_registerable":
+        return "Reserved name — cannot be registered or queried"
     if registry is None:
         prefix = {"item": "customItem", "user": "customUser"}.get(scope, "customEvent")
         return f"{prefix}:{name} ({QUERY_NAME_UNKNOWN})"
     return "Not registered — cannot query"
+
+
+PARAM_TABLE_HEADER = ("| Parameter | Query Name | Type | Description | Example Value |",
+                      "|---|---|---|---|---|")
+
+
+def _param_row(p, registry):
+    """One parameter's markdown row. Shared by the per-event and common tables.
+
+    These were two identical copies. The column set and the scope-resolution
+    rule are one decision, and this change had to edit both of them — which is
+    the cost the duplication was charging.
+    """
+    import param_naming
+
+    try:
+        scope, _ambiguous = param_naming.resolve_scope(p["name"], p.get("scope"), registry)
+    except ValueError:
+        scope = p.get("scope")  # query_name catches it and returns Needs confirmation
+    return (f"| {_md_cell(p['name'])} "
+            f"| {_md_cell(query_name(p['name'], scope, registry))} "
+            f"| {_md_cell(p['type'])} "
+            f"| {_md_cell(p['description'])} | {_md_cell(p['example'])} |")
 
 
 def to_markdown(events, user_properties, common_parameters=None, registry=None):
@@ -673,36 +969,16 @@ def to_markdown(events, user_properties, common_parameters=None, registry=None):
                 lines.append(ev["description"])
             lines.append("")
             if ev["parameters"]:
-                lines.append("| Parameter | Query Name | Type | Description | Example Value |")
-                lines.append("|---|---|---|---|---|")
+                lines.extend(PARAM_TABLE_HEADER)
                 for p in ev["parameters"]:
-                    try:
-                        scope, _ambiguous = param_naming.resolve_scope(p["name"], p.get("scope"), registry)
-                    except ValueError:
-                        scope = p.get("scope")  # query_name catches it and returns Needs confirmation
-                    lines.append(
-                        f"| {_md_cell(p['name'])} "
-                        f"| {_md_cell(query_name(p['name'], scope, registry))} "
-                        f"| {_md_cell(p['type'])} "
-                        f"| {_md_cell(p['description'])} | {_md_cell(p['example'])} |"
-                    )
+                    lines.append(_param_row(p, registry))
                 lines.append("")
     if common_parameters:
         lines.append("## Common Parameters")
         lines.append("")
-        lines.append("| Parameter | Query Name | Type | Description | Example Value |")
-        lines.append("|---|---|---|---|---|")
+        lines.extend(PARAM_TABLE_HEADER)
         for p in common_parameters:
-            try:
-                scope, _ambiguous = param_naming.resolve_scope(p["name"], p.get("scope"), registry)
-            except ValueError:
-                scope = p.get("scope")  # query_name catches it and returns Needs confirmation
-            lines.append(
-                f"| {_md_cell(p['name'])} "
-                f"| {_md_cell(query_name(p['name'], scope, registry))} "
-                f"| {_md_cell(p['type'])} "
-                f"| {_md_cell(p['description'])} | {_md_cell(p['example'])} |"
-            )
+            lines.append(_param_row(p, registry))
         lines.append("")
     if user_properties:
         lines.append("## User Properties")
@@ -827,16 +1103,64 @@ def backup_existing():
     return dest, counts
 
 
-def write_outputs(source, result):
-    """Writes the outputs and returns (data, replaced). replaced describes the previous taxonomy that was replaced."""
+def _load_saved_parse_options(source_label) -> dict:
+    """Column map / sheet name saved with the previous taxonomy, if it was the same source.
+
+    Returns {} on anything unexpected — a missing file, unreadable JSON, a
+    different source, or a column_map that isn't a string->string mapping. This
+    runs before parsing and silently changes how columns are read, so anything
+    it cannot fully vouch for has to be ignored rather than half-applied.
+    """
+    try:
+        data = json.loads(taxonomy_json_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict) or data.get("source") != source_label:
+        return {}
+    out = {}
+    saved_map = data.get("column_map")
+    if isinstance(saved_map, dict) and saved_map and all(
+            isinstance(k, str) and isinstance(v, str) for k, v in saved_map.items()):
+        out["column_map"] = saved_map
+    if isinstance(data.get("sheet_name"), str) and data["sheet_name"]:
+        out["sheet_name"] = data["sheet_name"]
+    return out
+
+
+def write_outputs(source, result, column_map=None, sheet_name=None):
+    """Writes the outputs and returns (data, replaced). replaced describes the previous taxonomy that was replaced.
+
+    column_map/sheet_name are stored so the same sheet can be re-synced without
+    them. A taxonomy whose columns needed --map used to record only its source,
+    so every later re-sync of that same sheet failed the same way and the author
+    had to reconstruct the mapping from the error message. The taxonomy is meant
+    to be re-parsed whenever the sheet changes, so that cost recurs forever.
+    """
     ga4_dir().mkdir(parents=True, exist_ok=True)
     backup_path, previous_counts = backup_existing()
+
     data = {
         "source": source,
+        # The last of the four .ga4 snapshots to get a timestamp — config.json,
+        # collected_events.json and custom_definitions.json all carried one, and
+        # this file did not, which is the shape of gap this project keeps
+        # finding: a pattern applied everywhere except one place.
+        #
+        # Milder than the registry case, because taxonomy_diff compares against
+        # live GA4 and will surface events the sheet has gained since. But the
+        # mapping ga-use reads comes from here, so "how old is this picture of
+        # the sheet" is worth being answerable without guessing from file mtime.
+        "parsed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "events": result["events"],
         "common_parameters": result.get("common_parameters", []),
         "user_properties": result.get("user_properties", []),
     }
+    # Written only when non-empty, so a taxonomy that never needed a mapping
+    # doesn't grow keys that read as "a mapping was required here".
+    if column_map:
+        data["column_map"] = dict(column_map)
+    if sheet_name:
+        data["sheet_name"] = sheet_name
     taxonomy_json_path().write_text(
         json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
     )
@@ -877,6 +1201,27 @@ def main(argv=None):
                     help="The event-taxonomy tab's name among several tabs. Example: --sheet \"GA4\"")
     args = ap.parse_args(argv)
     overrides = parse_map_arg(args.map_arg)
+    # The full resolved path, not the basename. `taxonomy.csv` and
+    # `event_taxonomy.xlsx` are ordinary names, so `2025/taxonomy.csv` and
+    # `2026/taxonomy.csv` compared equal and last year's column mapping was
+    # silently applied to this year's sheet — the precise failure the comment
+    # below warns about, let through by the gate meant to prevent it.
+    source_label = (args.source if _is_sheets_url(args.source)
+                    else str(Path(args.source).expanduser().resolve()))
+    # Fall back to the mapping saved with the previous taxonomy — but only when
+    # it describes the SAME source. A mapping is a statement about one sheet's
+    # column headers; applying it to a different sheet would not error, it would
+    # map the wrong columns and produce a taxonomy that looks fine. An explicit
+    # --map always wins, so this can never override what the caller asked for.
+    reused_map = reused_sheet = False
+    if not overrides or args.sheet_name is None:
+        saved = _load_saved_parse_options(source_label)
+        if not overrides and saved.get("column_map"):
+            overrides = saved["column_map"]
+            reused_map = True
+        if args.sheet_name is None and saved.get("sheet_name"):
+            args.sheet_name = saved["sheet_name"]
+            reused_sheet = True
     try:
         if _is_sheets_url(args.source):
             import sheets_reader
@@ -957,7 +1302,7 @@ def main(argv=None):
         sys.exit(1)
 
     _data, replaced = write_outputs(
-        args.source if _is_sheets_url(args.source) else Path(args.source).name, result
+        source_label, result, column_map=overrides, sheet_name=args.sheet_name
     )
     payload = {
         "ok": True,
@@ -967,6 +1312,13 @@ def main(argv=None):
         "json": str(taxonomy_json_path()),
         "md": str(taxonomy_md_path()),
     }
+    # Say so when options came from the saved taxonomy rather than the command
+    # line. These change how columns are read, and an option applied silently is
+    # one nobody can question when the result looks subtly wrong.
+    if reused_map:
+        payload["reused_column_map"] = dict(overrides)
+    if reused_sheet:
+        payload["reused_sheet_name"] = args.sheet_name
     # If an existing taxonomy was replaced, report the previous counts alongside
     # it — so the skill can immediately notice an accident like 31 events
     # becoming 1 (parsing the wrong file/sheet) and tell the user.
@@ -1018,6 +1370,42 @@ def main(argv=None):
             "with no events in it, so analysis would have nothing to map questions against. "
             "Check the file and re-parse before moving on."
         )
+    absorbed = result.get("absorbed_common") or []
+    if absorbed:
+        listed = ", ".join(f"{p} -> {ev}" for ev, p in absorbed[:6])
+        warnings.append(
+            f"{len(absorbed)} parameter(s) sit under a category that reads like a shared/common "
+            f"block, but were attached to an event because of where they are in the sheet "
+            f"({listed}). A common-parameter block is only kept separate when it sits **above "
+            "the first event**; below or between events it becomes that event's parameters, "
+            "silently. If these apply to every event, move the block above the first event and "
+            "re-parse — otherwise analysis will think only that one event carries them."
+        )
+    # Common parameters get the same treatment as event parameters here. They
+    # ride on every event, so an items-array name left unscoped in the common
+    # block flips the answer on every event at once — find_unrecognized_scopes
+    # already looked at them, and these two skipping the block was an
+    # inconsistency, not a decision.
+    unscoped_items = find_unscoped_item_fields(
+        result["events"], result.get("common_parameters"))
+    if unscoped_items:
+        listed = "; ".join(f"{ev}: {', '.join(names)}" for ev, names in unscoped_items)
+        warnings.append(
+            "These parameters are named after ecommerce items-array fields but have no scope "
+            f"stated, so they defaulted to event scope — {listed}. That flips the answer rather "
+            "than nudging it: on this same taxonomy, item_id scoped as an item resolved to the "
+            "standard itemId dimension while the unscoped one resolved to customEvent:item_id, "
+            "and price went from itemRevenue to \"cannot query\". A bare item_name sent as a "
+            "direct event parameter is genuinely a different value from itemName in the items "
+            "array, so this is not a naming quibble. Fill in the scope column (item) and "
+            "re-parse — unless these really are event-level parameters, which happens on "
+            "non-ecommerce events."
+        )
+    warnings.extend(find_limit_violations(result["events"], result.get("user_properties"),
+                                          result.get("common_parameters")))
+    registry_warning = _registry_freshness_warning(_load_registry())
+    if registry_warning:
+        warnings.append(registry_warning)
     if warnings:
         payload["warnings"] = warnings
     print(json.dumps(payload, ensure_ascii=False))

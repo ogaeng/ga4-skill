@@ -9,6 +9,7 @@ import argparse
 import json
 import re
 import sys
+from datetime import datetime, timezone
 
 from ga4_common import (
     custom_definitions_path,
@@ -118,6 +119,13 @@ def fetch(runner=None):
     dims, mets = runner(property_id)
     registry = build_registry(dims, mets)
     registry["property_id"] = property_id
+    # Stamped for the same reason collected_events.json is: this file decides
+    # whether a parameter is reported as queryable, and it is a snapshot. A
+    # definition registered in GA4 after the snapshot still reads "Not
+    # registered — cannot query", sending the marketer to register something
+    # they already registered; one deleted since still reads as registered, and
+    # the query 400s. Neither is visible without knowing how old the file is.
+    registry["fetched_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     return registry
 
 
