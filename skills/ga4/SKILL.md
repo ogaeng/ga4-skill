@@ -48,6 +48,7 @@ Run it with the system `python3` (stdlib only — it must work even without a ve
 
 | Field | Meaning |
 |---|---|
+| `ga4_dir` / `ga4_dir_present` | the folder actually searched, and whether it exists. **Check this first.** `.ga4` is resolved against the current working directory, so running from the wrong folder makes every field below `false` at once — which reads as "nothing is set up" and routes an already-connected user back into onboarding. When it's `false` the output carries a `hint`; confirm the working directory (or `GA4_DIR`) and re-run before routing anyone anywhere |
 | `oauth_client_present` | `.ga4/oauth_client.json` exists (the OAuth client the administrator created) |
 | `token_present` | login complete (token.json + refresh_token) |
 | `property_configured` / `property_id` | GA4 property selection complete |

@@ -115,11 +115,28 @@ def normalize_property_id(raw):
     )
 
 
-def save_property(property_id, name=None, account=None) -> dict:
+def save_property(property_id, name=None, account=None,
+                  currency_code=None, time_zone=None) -> dict:
+    """Persists the property selection, including its currency and timezone.
+
+    currency_code and time_zone come from ga4_admin.py get-property (this script
+    is stdlib-only and cannot call the API itself, hence passing them in). They
+    are stored because neither can be inferred and both change what an answer
+    means: a property measured here runs on Asia/Seoul time and reports revenue
+    in USD, so reading it as won is out by roughly 1300x. Report responses carry
+    them too, but only for the runReport family — realtime responses have no
+    metadata block, so without this the currency would be unknowable there.
+
+    Written as None when not supplied rather than omitted, so a config saved by
+    an older version and one saved without the lookup look the same to readers:
+    absent means "not known", never "no currency".
+    """
     cfg = {
         "property_id": normalize_property_id(property_id),
         "property_name": name,
         "account": account,
+        "currency_code": currency_code,
+        "time_zone": time_zone,
         "saved_at": datetime.now(timezone.utc).isoformat(),
     }
     save_config(cfg)
@@ -133,10 +150,15 @@ def main(argv=None):
     sp.add_argument("property_id")
     sp.add_argument("--name")
     sp.add_argument("--account")
+    # Both come from ga4_admin.py get-property. See save_property's docstring for
+    # why they are worth a second call at selection time.
+    sp.add_argument("--currency", help="Reporting currency, e.g. USD")
+    sp.add_argument("--time-zone", dest="time_zone", help="Property timezone, e.g. Asia/Seoul")
     args = ap.parse_args(argv)
     if args.cmd == "save-property":
         try:
-            cfg = save_property(args.property_id, args.name, args.account)
+            cfg = save_property(args.property_id, args.name, args.account,
+                                args.currency, args.time_zone)
         except ValueError as e:
             # Always a single clean JSON blob for the marketer — never show a
             # stack trace. hint must never be an empty string. An empty hint

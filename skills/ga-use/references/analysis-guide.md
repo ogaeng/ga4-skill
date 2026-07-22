@@ -56,13 +56,22 @@ so a "top 3 by revenue" query returned the three *worst* performers and looked c
 
 **User and session counts are deduplicated values, so summing rows split by dimension inflates
 them beyond the true total.** A user spanning multiple days/countries is counted once per row.
-Observed (production property, 2026-06):
+Measured on a live property over one month, summing daily rows against the true monthly total:
 
-| Metric | Summed across daily rows | True monthly total | Error |
-|---|---:|---:|---|
-| `activeUsers` | 1,000 | 900 | **+13%** |
-| `sessions` | 1,100 | 1,100 | +0.7% |
-| `eventCount` | 10,000 | 10,000 | None |
+| Metric | Summed across daily rows vs. true total |
+|---|---|
+| `activeUsers` | **+13%** — the inflation is large enough to change a conclusion |
+| `sessions` | +0.7% — small here, but not zero, and it grows with the date range |
+| `eventCount` | exact match — event counts are additive |
+
+> **Round currency before reporting it.** GA4 returns revenue as a full float, and its own
+> aggregation carries rounding noise: the same metric and period came back as a full float ending
+> in `...740000000005` with no dimension, and cleanly as `...74` when split by `currencyCode` —
+> measured on a live property, and confirmed to come from the API itself rather than these
+> scripts. Two
+> consequences: never paste the raw string to a marketer, and **never report a difference in the
+> last few digits as a change** — a period-over-period delta of `0.000000000005` is noise, not
+> movement.
 
 Metrics that count events, like `eventCount`, are safe to sum, but **metrics ending in `~Users`,
 session counts, rates, and averages must not be.** "How many users this month?" is the most
@@ -105,8 +114,8 @@ Check the registry's `kind` and put it under the matching `dimensions`/`metrics`
 
 ### Check the unit and convert before describing the result
 The registry's `type` is the unit. **If it's `TYPE_MILLISECONDS`, divide by 1000 to convert to
-seconds** before describing it. If `stay_time`'s sum comes back as 11,222,333,444, reporting that
-number as-is is unreadable to a marketer. Read `type` from the `default` variant — the `count`
+seconds** before describing it. A millisecond sum comes back as an eleven-digit number, which is
+unreadable to a marketer as-is — and worse, looks like a plausible count rather than a wrong unit. Read `type` from the `default` variant — the `count`
 variant is always `TYPE_INTEGER`, which loses the unit information.
 
 ### Don't assume an empty result means "no data"
@@ -431,6 +440,136 @@ echo '{"dimensions":["itemCategory"],"metrics":["itemRevenue","itemsPurchased"],
 > silently returns zero rows — no error, since it's a perfectly valid filter, it just doesn't match
 > anything. If a category/name filter unexpectedly returns nothing, re-query without the filter
 > first and copy the exact value as GA4 returns it, HTML entities included.
+>
+> Any filtered query that comes back with **zero rows** now carries a `note` saying exactly this.
+> Treat that note as an instruction, not decoration: **do not report zero to the marketer until you
+> have re-run without the filter.** Zero and "never matched" are indistinguishable in the response
+> itself, and reporting "this category earned nothing" about a category that sells is worse than
+> saying nothing.
+
+> Warning: **item-scoped revenue and event-scoped revenue cannot go in one report.** Asking for
+> `totalRevenue` (or `purchaseRevenue`) together with `itemRevenue` fails, and GA4's message names
+> no field at all — observed verbatim on a live property: `"Please remove  to make the request
+> compatible for example."`, with the slot empty. The scripts now diagnose this and name the actual
+> pair, but the shape to plan for is: **split it into two queries.** Item-scoped fields describe
+> products *inside* an event, so GA4 will not put them in the same table as event/session totals.
+>
+> The rule, measured exhaustively on a live property (105 metric pairs + 45 dimension/metric
+> combinations; all 33 failures fit it with no exceptions): **a report fails iff it mixes the two
+> poles below.** Anything in "neutral" joins either pole freely.
+>
+> | group | fields |
+> |---|---|
+> | **Item pole** | `itemName`, `itemCategory`, `itemId`, `itemRevenue`, `grossItemRevenue` |
+> | **Order pole** | `totalRevenue`, `purchaseRevenue`, `averagePurchaseRevenue`, `transactions`, `ecommercePurchases`, `eventCount` |
+> | **Neutral** | `sessions`, `totalUsers`, `purchaserRate`, `itemsPurchased`, `itemsViewed`, `itemsAddedToCart`, `cartToViewRate` |
+>
+> Two traps worth naming, because both invite an unnecessary split: the three item *dimensions*
+> behave identically to each other (one rule, not three), and item **count** metrics are neutral
+> even though they look item-scoped — `itemName` + `itemsPurchased` and `itemsViewed` +
+> `totalRevenue` are both fine. It is item *revenue* that cannot sit beside order revenue, not
+> everything with "item" in the name.
+>
+> The field list above is a verified subset, not the whole GA4 schema — it covers the common
+> ecommerce fields. For anything outside it, run the query and let the script's diagnosis name the
+> pair; it queries GA4 itself and so also covers custom (`customItem:`) fields.
+
+> Warning: **do not sum a session/user metric across an item-scoped dimension.** Splitting `sessions`
+> by `itemName` is allowed and returns no error, but one session that viewed six products is counted
+> under all six, so the column sums to several times the property's real session count (measured on
+> a live property: the per-item sum came out over 5x the true total). Report those per-item numbers
+> as "sessions that involved this item" and never as a share of total sessions. For a denominator,
+> run a second query without the item dimension.
+
+### What GA4 says about the response itself (`metadata`)
+Every runReport/runPivotReport response carries a `metadata` block that this skill now surfaces.
+(Realtime responses have no metadata field at all, so the key is simply absent there.)
+
+**`currency_code` — state it, never infer it.** This is the property's reporting currency, and it
+does not have to match the country, the timezone, or the language of the conversation. Measured on
+a live property: `time_zone` is `Asia/Seoul` while `currency_code` is `USD`. A revenue figure read
+as won instead of dollars is wrong by roughly 1300x, and nothing else in the response would
+reveal it. Write "USD 1234.50", never a bare number.
+
+**`time_zone`** is the property's timezone — what `today`/`28daysAgo` resolve against, which is not
+necessarily the machine's timezone.
+
+Three flags appear **only when true**, and each one changes whether the numbers can be quoted:
+
+| flag | what it means |
+|---|---|
+| `sampling` | the report is an estimate from a sampled subset, not a count — say so, and don't treat small differences as real |
+| `subject_to_thresholding` | GA4 withheld rows to protect user privacy; totals are short by an unknown amount, so treat them as a **lower bound** |
+| `data_loss_from_other_row` | high-cardinality values were collapsed into one `(other)` row, so a "top N" is missing an unrecoverable tail — narrow the query if the tail matters |
+
+When any of these fire, the explanation is also prepended to `note`, sampling first.
+
+> Honesty about coverage: all three flags came back false on the property these skills were
+> measured against, so the flag paths are pinned by tests but **have not been exercised against a
+> live sampled or thresholded property**. The currency/timezone fields were measured directly.
+
+### A daily series with days missing from it (`missing_dates`)
+GA4 omits a row entirely when **every** requested metric is zero for it. In a revenue-by-date
+query that means a day with no orders is simply absent. Measured on a live property: a 7-day
+`purchaseRevenue` by `date` query returned six rows, and the missing day had over a thousand
+sessions and zero orders — the same query for `sessions` returned all seven.
+
+Nothing about the response looks wrong, and the damage is arithmetic. A daily average taken over
+the returned rows divides by 6 instead of 7 and lands ~17% high, and a trend line joins the two
+surrounding days and hides the zero. `missing_dates` lists the dropped days; treat them as **real
+zeros** and count them in.
+
+Limitation, deliberately: gaps are detected **between** the dates present, so a day missing at the
+very start or end of the range is not caught. Resolving `6daysAgo`/`today` locally would need the
+property's timezone, which these scripts don't have — an off-by-one-day claim near midnight would
+be worse than the gap it closes. When exact day counts matter, state the range explicitly with
+absolute dates.
+
+### `(not set)` ranks like a real value but isn't one (`unset_dimensions`)
+GA4 fills a dimension it received no value for with the literal string `(not set)`, which then
+sorts and ranks like any other row. Measured on a live property: **"top coupons by revenue" put
+`(not set)` first, holding most of the revenue** — it simply means "no coupon was used". And
+`shippingTier` came back 100% unset across every purchase.
+
+The response carries `unset_dimensions` with two lists:
+- `partly_unset` — `(not set)` is mixed in with real values. **Never present it as the top item.**
+  Exclude it from the ranking, or name it explicitly ("orders with no coupon").
+- `fully_unset` — no row has a value at all. The event is firing but the site never attaches that
+  parameter, so this is a **tracking gap**, not a breakdown. This is the parameter-level twin of
+  `uninstrumented_metrics` below, and it is how the parameter case gets caught: the event
+  inventory cannot see inside events, but an all-unset response gives it away.
+
+`row_counts` gives `{unset, total}` per dimension so you can judge whether to look. Both of these
+were measured on the same property: `orderCoupon` had **2 unset rows out of 53** and those two held
+most of the revenue, while `pagePathPlusQueryString` had **1 unset row out of tens of thousands**
+and was immaterial.
+The counts are reported rather than filtered on, because a threshold that silenced the second would
+eventually silence the first — row share and value share are not the same thing.
+
+The share `(not set)` holds **of a metric** is deliberately not computed, because working it out
+means summing rows — right for revenue, wrong for sessions or users (see "Metrics you must not
+sum"). If you need that split, run a properly filtered query for it.
+
+### A zero that means "never tracked" (`uninstrumented_metrics`)
+"How much did we refund?" answered with "0" is the most damaging wrong answer in ecommerce
+analysis: no error, and a completely plausible number. GA4 only records a refund if the site sends
+a `refund` event, so a property that never implemented refund tracking reports `refundAmount` = 0
+forever — indistinguishable from a shop that genuinely refunded nothing.
+
+When a report is all-zero for a metric whose backing event has never been recorded (checked against
+ga-taxonomy's `.ga4/collected_events.json`), the response carries an `uninstrumented_metrics` key
+and leads its `note` with the explanation. **When you see that key, report a tracking gap, never a
+business result.** Say "this isn't being tracked — the site never sends the `refund` event", not
+"there were no refunds". The second one ends the conversation with a false fact.
+
+Metrics covered: refund, promotion (`view_promotion`/`select_promotion`), item list
+(`view_item_list`/`select_item`), cart, checkout, item view, and purchase-backed metrics.
+
+Two limits worth knowing. The check stays silent when `.ga4/collected_events.json` is absent (run
+ga-taxonomy's event collection first) or describes a different property. And it only covers metrics
+backed by a whole **event** — `shippingAmount`, `taxAmount` and `itemDiscountAmount` depend on
+*parameters inside* the purchase event, which the inventory cannot see, so a zero there is still
+ambiguous. If a marketer asks about those, check the taxonomy for the parameter before answering.
 
 ### Cart-to-purchase funnel, filtered to one device (`ga4_funnel.py`)
 The natural-looking mistake is mixing a step's `field`/`event_name` mode with a top-level `and` —

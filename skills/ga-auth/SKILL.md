@@ -48,7 +48,14 @@ The audience is **non-technical marketers**. Most have never touched GCP or OAut
 ```bash
 python3 {SKILLS_DIR}/ga-auth/scripts/ga4_status.py
 ```
-Use the output JSON to decide which step to enter:
+**First check `ga4_dir_present`.** If it is `false`, every flag below is also `false`, and that
+combination does *not* mean the setup is broken — `.ga4` is resolved against the current working
+directory, so it also happens when the command runs from the wrong folder. The output carries a
+`hint` naming the exact path that was searched. Confirm you are in the marketer's project directory
+(or set `GA4_DIR`) and re-run **before** entering Step 2: sending an already-connected user back
+through the OAuth setup costs them a long, painful detour aimed at the wrong problem.
+
+Once `ga4_dir_present` is `true`, use the output JSON to decide which step to enter:
 
 | oauth_client_present | token_present | property_configured | → Step |
 |---|---|---|---|
@@ -100,10 +107,21 @@ Then run it (this blocks until the browser flow completes, so use a generous tim
    ```
 2. Present it grouped by account for readability, and have the user pick which property to use. If there are many, summarize counts per account and have them pick a representative property.
 3. **If the list is empty (`[]`)** — authentication succeeded, but this account has no accessible GA4 properties. The most common cause is **logging in with the wrong account**. Confirm the account has GA4 access, and if needed, **log in again** with the correct account (see the re-login note below).
-4. Save the selection:
+4. Look up the property's currency and timezone — the listing above doesn't carry them:
    ```bash
-   python3 {SKILLS_DIR}/ga-auth/scripts/ga4_auth.py save-property <PROPERTY_ID> --name "<NAME>" --account "<ACCOUNT>"
+   .ga4/venv/bin/python {SKILLS_DIR}/ga-auth/scripts/ga4_admin.py get-property <PROPERTY_ID>
    ```
+5. Save the selection, passing both through:
+   ```bash
+   python3 {SKILLS_DIR}/ga-auth/scripts/ga4_auth.py save-property <PROPERTY_ID> \
+     --name "<NAME>" --account "<ACCOUNT>" --currency "<CURRENCY_CODE>" --time-zone "<TIME_ZONE>"
+   ```
+   **Don't skip the lookup.** Neither value can be inferred, and both change what an answer means:
+   a property measured during development runs on `Asia/Seoul` time while reporting revenue in
+   `USD`, so reading its revenue as won is out by roughly 1300x. Report responses carry these too,
+   but only for the runReport family — a realtime response has no metadata at all, so without this
+   the currency is unknowable there. If step 4 fails, still save the rest; the fields are stored as
+   `null`, which reads as "not known" rather than "no currency".
 
 ### Re-login to switch accounts
 To log in again with a different account, re-run `ga4_login.py` (it uses `prompt=consent`, so the account picker appears cleanly).

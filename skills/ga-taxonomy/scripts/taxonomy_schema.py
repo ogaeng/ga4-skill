@@ -61,6 +61,21 @@ EVENT_FIELD_ALIASES = {
 # The API does not expose "is this auto-collected", so this has to be
 # hardcoded — same pattern as param_naming.STANDARD_EQUIVALENTS. Add an entry
 # only after confirming it in the official documentation.
+#
+# Checked against the full official list (support.google.com/analytics/answer/
+# 9234069) on 2026-07-22: it holds 43 names, this held 21. The 22 that were
+# missing were all app-stream events — store purchases/refunds/subscriptions,
+# AdMob, FCM notifications, Firebase in-app messaging and dynamic links.
+# Anything absent here is classified as "collected but undefined", i.e. reported
+# to the marketer as a gap in their taxonomy — so an incomplete list tells them
+# to go document events that no one on their team can control or remove. The
+# app_store_* four make that worst: they look like deliberate ecommerce
+# instrumentation, so the false gap is also the most believable one.
+#
+# The list is one-directional in its failure mode. A name missing here produces
+# a confident false gap; a name wrongly present here silently hides a real one.
+# Neither is visible from the output, so re-check against the official page
+# rather than reasoning about whether a name "looks automatic".
 AUTO_COLLECTED_EVENTS = {
     # Web: enhanced measurement / automatically collected
     "first_visit": "When a user visits for the first time",
@@ -85,6 +100,35 @@ AUTO_COLLECTED_EVENTS = {
     "app_remove": "When the app is removed from an Android device (Play Store-detected)",
     "app_clear_data": "When a user clears the app's data on an Android device",
     "app_exception": "When the app crashes or throws an exception",
+    "error": "When an event could not be recorded properly",
+    # App streams: store purchases, refunds and subscriptions. Ecommerce-relevant
+    # and easy to mistake for events the site/app team implemented deliberately —
+    # they are not, so asking anyone to document them is asking for the
+    # impossible.
+    "app_store_refund": "When an in-app purchase is refunded by the store",
+    "app_store_subscription_cancel": "When a paid subscription is cancelled",
+    "app_store_subscription_convert": "When a free trial converts to a paid subscription",
+    "app_store_subscription_renew": "When a paid subscription renews",
+    # App streams: AdMob / Mobile Ads SDK
+    "ad_click": "When a user clicks an ad",
+    "ad_exposure": "When an ad from the Mobile Ads SDK appears on screen",
+    "ad_impression": "When a user sees an ad impression",
+    "ad_query": "When the Mobile Ads SDK makes an ad request",
+    "ad_reward": "When a rewarded ad grants a reward",
+    "adunit_exposure": "When an ad unit from the Mobile Ads SDK is displayed",
+    # App streams: Firebase Cloud Messaging notifications
+    "notification_dismiss": "When a user dismisses an FCM notification",
+    "notification_foreground": "When an FCM notification arrives with the app in the foreground",
+    "notification_open": "When a user opens an FCM notification",
+    "notification_receive": "When an FCM notification arrives with the app in the background",
+    # App streams: Firebase campaigns, in-app messaging, dynamic links
+    "firebase_campaign": "When the app is launched with campaign parameters",
+    "firebase_in_app_message_action": "When a user acts on a Firebase In-App Message",
+    "firebase_in_app_message_dismiss": "When a user dismisses a Firebase In-App Message",
+    "firebase_in_app_message_impression": "When a user sees a Firebase In-App Message",
+    "dynamic_link_app_open": "When a user reopens the app via a dynamic link",
+    "dynamic_link_app_update": "When the app is updated and opened via a dynamic link",
+    "dynamic_link_first_open": "When a user opens the app for the first time via a dynamic link",
 }
 
 

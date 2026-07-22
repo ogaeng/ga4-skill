@@ -21,7 +21,40 @@ STANDARD_EQUIVALENTS = {
     "video_title": "videoTitle",
     "method": "method",
     "content_type": "contentType",
+    # Added 2026-07-22. Enhanced measurement sends these alongside the entries
+    # above, from the same events, and GA4 populates the matching standard
+    # dimension directly. Five were confirmed by querying a live property and
+    # getting real values back: linkDomain, linkClasses, outbound (outbound
+    # click), videoUrl, videoProvider (video events).
+    "link_domain": "linkDomain",
+    "link_classes": "linkClasses",
+    "outbound": "outbound",
+    "video_url": "videoUrl",
+    "video_provider": "videoProvider",
+    # These three came back "(not set)" on that property only because it has no
+    # such data — no file_download events at all, and its outbound links carry
+    # neither id nor text. The dimensions do exist in its metadata, and each is a
+    # documented parameter of the very events whose siblings above are already
+    # confirmed (link_url/file_name). Weaker evidence than the five above, so
+    # recorded as such rather than presented as measured.
+    "link_id": "linkId",
+    "link_text": "linkText",
+    "file_extension": "fileExtension",
 }
+
+# Deliberately NOT in the table above, though each has a standard dimension that
+# exists — and two of them return real data on a live property, which is exactly
+# what makes them tempting:
+#   language -> language     the device/browser language GA4 derives itself. A
+#                            taxonomy parameter that happens to be named
+#                            `language` is a different value entirely.
+#   visible  -> visible      returns true/false live, but which event parameter
+#                            feeds it could not be established. Unattributed.
+#   achievement_id, character, group_id
+#                            gaming recommended-event parameters, which require
+#                            registration like any other custom parameter.
+# This is the same trap the source/medium/campaign block below describes: a
+# matching name is not evidence of a matching source.
 
 # items array field name -> standard item-scoped dimension. Consulted ONLY when
 # scope == "item". Applying it to an event-scoped parameter would reproduce the

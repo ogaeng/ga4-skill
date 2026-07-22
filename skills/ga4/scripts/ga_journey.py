@@ -218,6 +218,22 @@ def _taxonomy_event_count(d):
     return len(events) if isinstance(events, list) else None
 
 
+# .ga4 is resolved against the *current working directory* (or GA4_DIR), so
+# running from a subdirectory makes every field below report false at once:
+# not logged in, no OAuth client, no venv, no dependencies. That reads as "the
+# whole setup is broken" and sends the user to redo the OAuth setup — long,
+# painful, and aimed at the wrong problem, when the only fault is where the
+# command was run from. Reporting the resolved path makes the diagnosis explain
+# itself. Duplicated verbatim in ga-auth/scripts/ga4_status.py; fix both together.
+def _dir_hint(d) -> str:
+    return (
+        f"No .ga4 directory at {d}. If you have not connected yet, that is "
+        "expected — the ga-auth skill creates it. If you have already connected, "
+        "you are running from the wrong folder: change to the project directory, "
+        "or set GA4_DIR to point at the existing .ga4."
+    )
+
+
 def build_journey() -> dict:
     d = ga4_dir()
     token = _read_json(d / "token.json") or {}
@@ -225,6 +241,8 @@ def build_journey() -> dict:
     venv_python = d / "venv" / "bin" / "python"
     journey = {
         "ok": True,
+        "ga4_dir": str(d),
+        "ga4_dir_present": d.is_dir(),
         "oauth_client_present": (d / "oauth_client.json").exists(),
         "token_present": bool(token.get("refresh_token")),
         "property_configured": _property_configured(cfg.get("property_id")),
@@ -234,6 +252,8 @@ def build_journey() -> dict:
         "venv_present": venv_python.exists(),
     }
     journey.update(dependency_status(venv_python))
+    if not journey["ga4_dir_present"]:
+        journey["hint"] = _dir_hint(d)
     return journey
 
 

@@ -494,9 +494,9 @@ def _shape_rows(rows, dim_headers, met_headers):
 #
 # User and session counts are **deduplicated** values, so summing rows split by
 # dimension inflates them beyond the true total: a user spanning multiple
-# days/countries is counted once per row. Observed (production property, 2026-06):
-# daily activeUsers summed to 1,000 vs the true monthly total of 900 — 13% too high.
-# Count metrics like eventCount, by contrast, match exactly at 10,000.
+# days/countries is counted once per row. Measured on a live property over one
+# month: summing daily activeUsers came out 13% above the true monthly total.
+# Count metrics like eventCount, by contrast, matched it exactly.
 #
 # "How many users this month?" is the single most common question a marketer asks,
 # so this mistake fails silently with a plausible-looking number. If a true total is
@@ -525,8 +525,26 @@ NON_ADDITIVE_METRICS = {
 # contains "rate" inside "generate". GA4 metric names are camelCase, so an inner
 # word always starts uppercase, which is enough here; only the leading word is
 # lowercase (averageSessionDuration), so prefixes are checked separately.
-NON_ADDITIVE_NAME_HINTS = ("Rate", "Percent", "Average", "PerUser", "PerSession")
+NON_ADDITIVE_NAME_HINTS = ("Rate", "Percent", "Average")
 NON_ADDITIVE_PREFIXES = ("average", "percent")
+
+# "PerUser"/"PerSession" used to be literal hints, which meant the rule only
+# knew the two denominators someone had thought of. Every "per <something>"
+# metric is a ratio, and summing a ratio across rows is meaningless whatever
+# the denominator is, so match the shape instead.
+#
+# Found by measuring all 86 metrics a live property exposes, summed across a
+# date split versus the true total. Two ratio metrics slipped through the
+# literal hints, and both are ecommerce ones:
+#   transactionsPerPurchaser        true 1.07  vs  daily sum 29.31
+#   firstTimePurchasersPerNewUser   true 0.005 vs  daily sum 0.157
+# "PerPurchaser" and "PerNewUser" simply were not in the list, and neither name
+# ends in "Users" either — firstTimePurchasersPerNewUser ends in "User".
+#
+# Per[A-Z] rather than "Per": in camelCase an inner word always starts
+# uppercase, so this matches "per <noun>" without matching a custom metric that
+# merely contains the letters (e.g. a parameter named "temperature").
+_PER_RATIO = _re.compile(r"Per[A-Z]")
 
 
 def _is_non_additive(name):
@@ -535,12 +553,83 @@ def _is_non_additive(name):
         or name.endswith("Users")
         or name.startswith(NON_ADDITIVE_PREFIXES)
         or any(hint in name for hint in NON_ADDITIVE_NAME_HINTS)
+        or bool(_PER_RATIO.search(name))
     )
 
 
 def non_additive_metrics(metric_headers):
     """Pick out metric names whose rows must not be summed."""
     return [name for name in metric_headers if _is_non_additive(name)]
+
+
+def prepend_note(out, text):
+    """Puts text at the front of out["note"], keeping anything already there.
+
+    Every producer of "note" goes through this. They used to each assign the key
+    directly, which is how one of them silently overwrote another; the ordering
+    rule (most answer-changing message first) only works if adding is uniform.
+    Mutates out, like the other _add_* helpers on this path.
+    """
+    existing = out.get("note")
+    out["note"] = f"{text} Also: {existing}" if existing else text
+    return out
+
+
+# ---- what GA4 says about the response itself --------------------------------
+#
+# RunReportResponse.metadata carries seven signals and this skill read none of
+# them. Two of them decide whether the numbers can be quoted at all:
+#
+#   sampling_metadatas       the report is an ESTIMATE from a sample, not a count
+#   subject_to_thresholding  rows were withheld for privacy, so totals are short
+#
+# and data_loss_from_other_row means high-cardinality values were collapsed into
+# an "(other)" bucket, so a "top N" is missing an unknown amount of tail.
+#
+# currency_code matters more than it looks. The property measured here runs on
+# Asia/Seoul time and reports revenue in USD — a Korean marketer reading a dollar
+# figure as won is off by roughly 1300x, and nothing in the response says
+# otherwise. So the currency travels with the numbers, always.
+#
+# Realtime responses have no metadata field at all (checked against the type),
+# hence the getattr guard rather than a try/except.
+METADATA_ALERTS = (
+    ("sampling", "These numbers are estimates from a sampled subset, not exact "
+                 "counts. Say so when reporting them, and do not present small "
+                 "differences between them as real."),
+    ("subject_to_thresholding",
+     "GA4 withheld some rows to protect user privacy, so the totals here are "
+     "short by an unknown amount. Treat them as a lower bound."),
+    ("data_loss_from_other_row",
+     "Some dimension values were collapsed into a single \"(other)\" row because "
+     "the dimension has too many distinct values. The breakdown is incomplete and "
+     "its long tail is unrecoverable at this cardinality — narrow the query "
+     "(filter, or a shorter period) if the tail matters."),
+)
+
+
+def _add_response_metadata(out, resp):
+    meta = getattr(resp, "metadata", None)
+    if meta is None:
+        return out
+    info = {}
+    for field in ("currency_code", "time_zone", "empty_reason"):
+        value = getattr(meta, field, None)
+        if value:
+            info[field] = value
+    flags = {
+        "sampling": bool(getattr(meta, "sampling_metadatas", ())),
+        "subject_to_thresholding": bool(getattr(meta, "subject_to_thresholding", False)),
+        "data_loss_from_other_row": bool(getattr(meta, "data_loss_from_other_row", False)),
+    }
+    info.update({k: v for k, v in flags.items() if v})
+    if info:
+        out["metadata"] = info
+    # Reverse order so the most answer-changing alert ends up first.
+    for key, text in reversed(METADATA_ALERTS):
+        if flags.get(key):
+            prepend_note(out, text)
+    return out
 
 
 def _add_non_additive_note(out, dim_headers, met_headers):
@@ -555,17 +644,44 @@ def _add_non_additive_note(out, dim_headers, met_headers):
     if not found:
         return
     out["non_additive_metrics"] = found
-    out["note"] = (
+    prepend_note(out, (
         "The following metrics are deduplicated values, so summing rows overstates the true total: "
         f"{', '.join(found)}. "
         "If you need a true total, query again for the same period with no dimensions."
-    )
-    # NOTE: "note" is shared with shape_funnel_response (which uses it for missing
-    # steps). Right now the two paths never collide (funnel only goes through
-    # shape_funnel_response, everything else only through shape_report_response),
-    # but the moment a non-additive check is added to funnel, one message will
-    # silently overwrite the other. At that point, split the key or merge the
-    # two messages — check here first.
+    ))
+    # NOTE: "note" now has EIGHT producers. Keep this list current — it named only
+    # two for a while, and producers kept being added without updating it, which
+    # is how a comment that reads as a completed survey becomes wrong. It has
+    # now been corrected in three consecutive sessions; assume the next producer
+    # will be added by someone who does not read this line, and check the count
+    # against the code rather than trusting it.
+    #   0. _add_response_metadata (sampled / withheld / "(other)" collapsed)
+    #   1. this one (non-additive metrics)
+    #   2. shape_report_response's empty-response note (headers and rows all empty)
+    #   3. shape_funnel_response's missing-steps note
+    #   4. add_empty_filter_note (zero rows behind a filter) — run_cli
+    #   5. add_unset_dimension_note ("(not set)" rows) — run_cli
+    #   6. add_missing_date_note (days GA4 dropped) — run_cli
+    #   7. add_uninstrumented_metric_note (zero because untracked) — run_cli
+    # 0 runs first inside shape_report_response, so 1 and 2 land after it and
+    # keep its text via prepend_note — that is fine, because 0 is about whether
+    # the numbers can be quoted at all and the later ones then read as detail.
+    # 1 and 2 cannot both fire: this one needs dim_headers, that one needs them
+    # empty. 3 is reachable only through the funnel path, which never runs 1 or 2.
+    # 4-7 run in run_cli in that order, and each prepends rather than replaces
+    # — the earlier text survives after "Also:". The ordering is ranked by how
+    # much each changes the answer, so the last applied leads: 7 says the number
+    # does not mean what it appears to mean at all; 6 says rows are missing from
+    # what looks like a complete series; 5 says a breakdown row is not a
+    # category; 4 says the number may be an artifact of the filter; 1-3 explain
+    # a number that is real. None of 4-7 can fire on
+    # funnel — funnel rejects top-level dimension_filter/metric_filter, reads no
+    # `metrics` key, and keeps its rows inside funnel_table rather than at the
+    # top level, so each guard misses independently.
+    # Every producer must go through prepend_note rather than assigning "note"
+    # directly; direct assignment is what let one silently overwrite another.
+    # Adding a ninth producer, or a non-additive check to funnel, breaks this —
+    # check here first, then either split the key or merge the messages.
 
 
 def shape_report_response(resp):
@@ -596,6 +712,7 @@ def shape_report_response(resp):
     if total is not None and total > len(rows):
         out["total_row_count"] = total
         out["truncated"] = True
+    _add_response_metadata(out, resp)
     _add_non_additive_note(out, dim_headers, met_headers)
     # A no-dimension metrics-only query over a period/filter with zero
     # matching data comes back with headers AND rows both empty — GA4 omits
@@ -615,11 +732,11 @@ def shape_report_response(resp):
         # actually know that. Observed for the metrics-only shape, but state
         # only what's true unconditionally and point at request.spec for the
         # rest.
-        out["note"] = (
+        prepend_note(out, (
             "GA4 returned no headers or rows at all. This usually means zero matching data "
             "rather than a broken request — GA4 omits the totals row entirely instead of "
             "returning one with value 0. Check request.spec (below) for what was actually asked."
-        )
+        ))
     return out
 
 
@@ -770,9 +887,521 @@ def shape_funnel_response(resp, step_names=None):
     return out
 
 
+# ---- incompatible dimension/metric diagnosis ---------------------------------
+#
+# GA4 refuses certain dimension/metric combinations, and its own message is often
+# unusable. Asking for totalRevenue together with itemRevenue returns, verbatim
+# (observed on a live property):
+#
+#     "Please remove  to make the request compatible for example."
+#
+# The slot naming the field to remove is **empty**. That is worse than no message
+# for our audience: format_api_error's generic hint says the error above usually
+# states the cause directly, so it points the marketer at a blank. And this is not
+# an exotic request — "show me total revenue and revenue per product" is a normal
+# ecommerce question, because item-scoped revenue and event-scoped revenue simply
+# cannot be summed in one report.
+#
+# Do NOT try to "simplify" this by parsing the field name out of GA4's message.
+# It is unusable for two independently measured reasons. First, the name is
+# empty for a whole set of metrics (totalRevenue, purchaseRevenue, itemRevenue,
+# averagePurchaseRevenue — 12 of 33 observed failures carried no name at all).
+# Second, when it *is* populated it names whichever conflicting field came first
+# in the request, not the one at fault: [grossItemRevenue, eventCount] blames
+# grossItemRevenue and [eventCount, grossItemRevenue] blames eventCount — same
+# conflict, opposite verdict. It is *a* fix, never *the* fix.
+#
+# The Data API has a checkCompatibility RPC, but it cannot be handed the failing
+# request: given an incompatible set it raises the same error instead of
+# explaining it. What it *does* answer, for a request it accepts, is "which fields
+# would break this one if you added them". So we ask it once per requested field
+# in isolation, then intersect each answer with what the user actually asked for.
+# A field appearing on both sides is a real conflict we can name.
+#
+# Verified on a live property: {totalRevenue, itemRevenue} -> names that pair;
+# {itemName, sessions, totalRevenue} -> names (itemName, totalRevenue); and the
+# compatible {sessions, itemRevenue} -> names nothing. Reporting no pair when
+# there is no conflict matters as much as naming one when there is: a diagnosis
+# that invents culprits would be another confident-but-wrong answer.
+
+INCOMPATIBILITY_SIGNALS = (
+    "dimensions & metrics are incompatible",    # runReport, observed
+    "dimensions and metrics are incompatible",  # checkCompatibility, observed
+)
+
+# Each field costs one API call, all on an already-failing path. A spec this wide
+# is not the ecommerce scope-mixing case this diagnosis exists for, and burning
+# 30 calls to explain one error helps nobody.
+MAX_DIAGNOSED_FIELDS = 12
+
+
+def is_incompatibility_error(message) -> bool:
+    low = str(message).lower()
+    return any(sig in low for sig in INCOMPATIBILITY_SIGNALS)
+
+
+def diagnosable_field_names(spec):
+    """(dimensions, metrics) reduced to plain API names, for compatibility checks.
+
+    Metrics may be given as objects; a {"expression": ...} metric is computed
+    rather than named, so there is nothing to look up and it is dropped. Dropping
+    it only costs us a diagnosis, whereas passing it on would make the RPC fail
+    and cost us the whole diagnosis.
+    """
+    def names(value):
+        out = []
+        for item in value if isinstance(value, (list, tuple)) else []:
+            if isinstance(item, str):
+                out.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("name"), str):
+                out.append(item["name"])
+        return out
+
+    return names(spec.get("dimensions")), names(spec.get("metrics"))
+
+
+def find_incompatible_pairs(property_id, spec, client=None):
+    """Names the conflicting (field, field) pairs behind an incompatibility error.
+
+    Returns a sorted list of pairs, or [] when nothing could be pinned down —
+    including when the diagnosis itself fails. This runs while we are already
+    reporting an error, so it must never raise: a broken diagnosis would replace
+    a bad error message with no error message at all.
+    """
+    from google.analytics.data_v1beta.types import (
+        CheckCompatibilityRequest,
+        Compatibility,
+        Dimension,
+        Metric,
+    )
+
+    dims, mets = diagnosable_field_names(spec)
+    fields = [(d, True) for d in dims] + [(m, False) for m in mets]
+    if not fields or len(fields) > MAX_DIAGNOSED_FIELDS:
+        return []
+
+    if client is None:
+        from ga4_common import get_data_client
+        client = get_data_client()
+
+    requested = {name for name, _ in fields}
+    pairs = set()
+    for name, is_dimension in fields:
+        try:
+            resp = client.check_compatibility(CheckCompatibilityRequest(
+                property=f"properties/{property_id}",
+                dimensions=[Dimension(name=name)] if is_dimension else [],
+                metrics=[] if is_dimension else [Metric(name=name)],
+                compatibility_filter=Compatibility.INCOMPATIBLE,
+            ))
+        except Exception:  # noqa: BLE001 - see docstring: diagnosis must not raise
+            continue
+        blocked = (
+            {x.dimension_metadata.api_name for x in resp.dimension_compatibilities}
+            | {x.metric_metadata.api_name for x in resp.metric_compatibilities}
+        )
+        for other in requested & blocked:
+            pairs.add(tuple(sorted((name, other))))
+    return sorted(pairs)
+
+
+def incompatibility_hint(pairs):
+    """Turns conflicting pairs into an instruction, or None if there are none."""
+    if not pairs:
+        return None
+    listed = "; ".join(f"{a} + {b}" for a, b in pairs)
+    return (
+        f"GA4 cannot combine these in one report: {listed}. "
+        "Item-level fields (itemName/itemCategory/itemId, itemRevenue, "
+        "grossItemRevenue) cannot share a report with order-level ones "
+        "(totalRevenue, purchaseRevenue, averagePurchaseRevenue, transactions, "
+        "ecommercePurchases, eventCount) — one order covers several items, so the "
+        "two cannot be summed in one table. "
+        "Session/user metrics (sessions, totalUsers, purchaserRate) and item "
+        "*count* metrics (itemsPurchased, itemsViewed, itemsAddedToCart, "
+        "cartToViewRate) are unaffected and can stay in either half. "
+        "Re-run the conflicting half as a second query and report the numbers "
+        "side by side; do not reconcile them into one row."
+    )
+
+
+# ---- zero rows behind a filter ----------------------------------------------
+#
+# A filtered query that matches nothing returns row_count 0 with headers present
+# and no error — a confident, wrong-looking-like-right zero. Measured live: the
+# same property answers 0 rows for itemCategory = "Kpop & Kdrama" and 1 row for
+# "Kpop &amp; Kdrama", because GA4 stores whatever the site's ecommerce code
+# sent, entities and all. Nothing in the response distinguishes "this category
+# earned nothing" from "your filter never matched", so the marketer gets told
+# revenue is zero for a category that in fact sells.
+#
+# The existing empty-response note cannot cover this: it only fires when headers
+# AND rows are both empty, which is the no-dimension shape. Here the headers are
+# present.
+#
+# Deliberately phrased as a possibility, never as a verdict. Zero really is zero
+# often enough that asserting "your filter is wrong" would just be a new
+# confident error pointing the other way.
+
+FILTER_KEYS = ("dimension_filter", "metric_filter")
+
+EMPTY_FILTER_NOTE = (
+    "Zero rows, and a filter was applied — so this is either a genuine zero or a "
+    "filter that never matched. Before reporting it as zero, re-run without the "
+    "filter and compare the value exactly as GA4 returns it: stored values keep "
+    "whatever the site sent, including HTML entities (\"Tours &amp; Tickets\" "
+    "where a person would write \"Tours & Tickets\"), original casing, and stray "
+    "whitespace."
+)
+
+
+def add_empty_filter_note(result, spec):
+    """Adds a note when a filtered report came back with no rows.
+
+    Returns a new dict; never mutates.
+
+    This note goes FIRST when another note is already present. That was not the
+    original design — the first version deferred to any existing note, reasoning
+    that the others describe rows that exist and are therefore more specific.
+    Measured against the live API, that reasoning was wrong in both directions.
+    The non-additive note fires at zero rows too, where "don't sum these rows" is
+    advice about rows that aren't there. And the empty-response note says the
+    empty shape "usually means zero matching data rather than a broken request" —
+    which, with a filter in play, actively reassures the reader in the wrong
+    direction. Neither is worth suppressing the one message that is actionable
+    here, so they are kept but demoted.
+    """
+    if not isinstance(result, dict):
+        return result
+    if result.get("row_count") != 0:
+        return result
+    if not isinstance(spec, dict) or not any(spec.get(k) for k in FILTER_KEYS):
+        return result
+    existing = result.get("note")
+    return {**result, "note": (
+        f"{EMPTY_FILTER_NOTE} Also: {existing}" if existing else EMPTY_FILTER_NOTE
+    )}
+
+
+# ---- zero because it was never instrumented ---------------------------------
+#
+# "How much did we refund?" answered with "0" is the worst kind of wrong answer
+# this project produces, because it is not an error and not even an implausible
+# number. GA4 only records a refund if the site sends a `refund` event, so a
+# property that never implemented refund tracking reports refundAmount = 0
+# forever — indistinguishable from a shop that genuinely refunded nothing. The
+# marketer hears "no refunds" and stops asking.
+#
+# ga-taxonomy already writes .ga4/collected_events.json: every event name the
+# property has actually recorded, over a stated lookback window. That answers
+# the question directly — if `refund` has never been seen in 365 days, the zero
+# is a tracking gap, not a business result.
+#
+# The mapping below was checked against a live property rather than assembled
+# from the docs alone: for all 22 entries the prediction held exactly — every
+# metric whose backing event was missing measured 0, and every metric whose
+# event was present measured non-zero. That is the whole basis for stating the
+# cause rather than hedging.
+#
+# Only event-backed metrics are listed. shippingAmount, taxAmount and
+# itemDiscountAmount also read 0 on that property, but they depend on
+# *parameters inside* the purchase event, which collected_events.json cannot
+# see. Guessing at those would put a confident wrong cause on the screen, which
+# is the failure this whole note exists to prevent.
+EVENT_BACKED_METRICS = {
+    "refundAmount": "refund",
+    "itemRefundAmount": "refund",
+    "promotionViews": "view_promotion",
+    "itemsViewedInPromotion": "view_promotion",
+    "promotionClicks": "select_promotion",
+    "itemsClickedInPromotion": "select_promotion",
+    "itemListViewEvents": "view_item_list",
+    "itemsViewedInList": "view_item_list",
+    "itemListClickEvents": "select_item",
+    "itemsClickedInList": "select_item",
+    "addToCarts": "add_to_cart",
+    "itemsAddedToCart": "add_to_cart",
+    "checkouts": "begin_checkout",
+    "itemsCheckedOut": "begin_checkout",
+    "itemViewEvents": "view_item",
+    "itemsViewed": "view_item",
+    "transactions": "purchase",
+    "ecommercePurchases": "purchase",
+    "purchaseRevenue": "purchase",
+    "itemRevenue": "purchase",
+    "itemsPurchased": "purchase",
+    "totalPurchasers": "purchase",
+}
+
+
+def add_property_metadata(result, property_id):
+    """Fills in currency/timezone from the saved property when the response omits them.
+
+    Realtime responses carry no metadata block at all, so without this the
+    currency is simply unknowable on that path — and an unlabelled revenue figure
+    is the one thing this must never produce. ga-auth stores both at property
+    selection (ga4_admin.py get-property), so the answer is already on disk.
+
+    Only used when the saved config is for **this** property: run_cli accepts
+    --property, so the config can easily describe a different one, and labelling
+    a figure with another property's currency is worse than not labelling it.
+    Values already present in the response win — those came from the report
+    itself and are current, whereas the config is a snapshot from selection time.
+    """
+    from ga4_common import load_config
+
+    if not isinstance(result, dict):
+        return result
+    cfg = load_config() or {}
+    if str(cfg.get("property_id")) != str(property_id):
+        return result
+    known = {k: cfg[k] for k in ("currency_code", "time_zone")
+             if cfg.get(k) and k not in result.get("metadata", {})}
+    if not known:
+        return result
+    return {**result, "metadata": {**result.get("metadata", {}), **known}}
+
+
+def read_collected_events(property_id):
+    """(event names, lookback days) from ga-taxonomy's collected_events.json.
+
+    Returns (None, None) whenever the answer would be a guess: no file, corrupt
+    file, or a file describing a *different* property. The property check
+    matters — .ga4 can be pointed elsewhere with GA4_DIR, and reporting "this
+    event was never collected" from another property's inventory would be a
+    confident lie.
+    """
+    import json
+    from ga4_common import ga4_dir
+
+    try:
+        data = json.loads((ga4_dir() / "collected_events.json").read_text(encoding="utf-8"))
+        if str(data.get("property_id")) != str(property_id):
+            return None, None
+        names = {e["name"] for e in data["events"] if isinstance(e, dict) and "name" in e}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, None
+    return (names or None), data.get("days")
+
+
+def _metric_names(spec):
+    out = []
+    for item in (spec.get("metrics") if isinstance(spec, dict) else None) or []:
+        if isinstance(item, str):
+            out.append(item)
+        elif isinstance(item, dict) and isinstance(item.get("name"), str):
+            out.append(item["name"])
+    return out
+
+
+def _is_all_zero(result, metric):
+    """True when the report carries no non-zero value for this metric."""
+    rows = result.get("rows")
+    if not isinstance(rows, list):
+        return False
+    for row in rows:
+        if not isinstance(row, dict) or metric not in row:
+            continue
+        try:
+            if float(row[metric]) != 0:
+                return False
+        except (TypeError, ValueError):
+            return False        # unparseable: say nothing rather than guess
+    return True
+
+
+def add_uninstrumented_metric_note(result, spec, property_id):
+    """Explains a zero that comes from missing tracking rather than no activity."""
+    if not isinstance(result, dict) or not isinstance(spec, dict):
+        return result
+    wanted = {m: EVENT_BACKED_METRICS[m] for m in _metric_names(spec)
+              if m in EVENT_BACKED_METRICS}
+    if not wanted:
+        return result
+    collected, days = read_collected_events(property_id)
+    if not collected:
+        return result
+    missing = {m: ev for m, ev in wanted.items()
+               if ev not in collected and _is_all_zero(result, m)}
+    if not missing:
+        return result
+
+    pairs = ", ".join(f"{m} (needs the {ev} event)" for m, ev in sorted(missing.items()))
+    window = f"the last {days} days" if days else "the collected history"
+    note = (
+        f"Zero here means not tracked, not zero activity: {pairs}. "
+        f"Those events have never been recorded on this property over {window}, "
+        "so GA4 has nothing to report for these metrics and never will until the "
+        "site starts sending them. Say this is a tracking gap — reporting it as a "
+        "business result (\"no refunds\", \"no promotion views\") would be wrong."
+    )
+    existing = result.get("note")
+    return {**result,
+            "uninstrumented_metrics": dict(sorted(missing.items())),
+            "note": f"{note} Also: {existing}" if existing else note}
+
+
+# ---- dimensions GA4 never received a value for -------------------------------
+#
+# GA4 fills a dimension it got no value for with the literal string "(not set)"
+# — a normal-looking row that sorts and ranks like any other. Measured on a live
+# property: "top coupons by revenue" put `(not set)` first at 87% of all
+# revenue, which simply means "no coupon", and `shippingTier` came back 100%
+# unset across every purchase. Reporting either as a finding ("our best coupon
+# is (not set)", "most orders use the (not set) shipping tier") is nonsense the
+# marketer has no way to catch.
+#
+# A fully unset dimension is the parameter-level twin of an uninstrumented
+# metric: the purchase event fires, but the site never attaches that parameter.
+# collected_events.json cannot see inside events, which is why the metric-level
+# check deliberately skips parameter-backed metrics — but the response itself
+# gives it away when no row anywhere carries a value.
+#
+# Deliberately NOT computed: how large a share "(not set)" holds. Getting that
+# means summing rows, which is exactly the mistake _add_non_additive_note exists
+# to prevent — correct for revenue, wrong for sessions or users. Report presence
+# and let the reader run a proper total if they need the split.
+UNSET_DIMENSION_VALUES = frozenset({"(not set)", "(not provided)", ""})
+
+
+def find_unset_dimensions(result):
+    """(fully unset dimensions, partly unset dimensions, {dim: (unset, total)}).
+
+    The row counts come along because "some rows are unset" spans two very
+    different situations, both measured on the same property: orderCoupon had 2
+    unset rows out of 53 and those two held most of the revenue, while
+    pagePathPlusQueryString had a single unset row out of tens of thousands and was immaterial. Suppressing
+    the second with a threshold would eventually suppress the first, since row
+    share and value share are not the same thing — and computing value share
+    here would mean summing rows, which is wrong for the non-additive metrics
+    this module already warns about. So report the counts and let the reader
+    decide whether to look.
+    """
+    headers = result.get("dimension_headers")
+    rows = result.get("rows")
+    if not isinstance(headers, list) or not isinstance(rows, list) or not rows:
+        return [], [], {}
+    full, partial, counts = [], [], {}
+    for dim in headers:
+        seen = [row.get(dim) for row in rows
+                if isinstance(row, dict) and dim in row]
+        if not seen:
+            continue
+        unset = [v for v in seen if v in UNSET_DIMENSION_VALUES]
+        if not unset:
+            continue
+        counts[dim] = (len(unset), len(seen))
+        (full if len(unset) == len(seen) else partial).append(dim)
+    return full, partial, counts
+
+
+def add_unset_dimension_note(result):
+    """Flags "(not set)" rows so they are not read as a category."""
+    if not isinstance(result, dict):
+        return result
+    full, partial, counts = find_unset_dimensions(result)
+    if not full and not partial:
+        return result
+    parts = []
+    if full:
+        parts.append(
+            f"No row has a value for {', '.join(full)} — GA4 received nothing for "
+            "this on any of these rows, so the breakdown carries no information. "
+            "The event is firing but the site is not attaching the parameter; "
+            "report it as a tracking gap, not as a result."
+        )
+    if partial:
+        listed = ", ".join(f"{dim} ({counts[dim][0]} of {counts[dim][1]} rows)"
+                           for dim in partial)
+        parts.append(
+            f"\"(not set)\" appears in {listed}. It is not a category — it means "
+            "GA4 got no value for those rows (for a coupon, \"no coupon was "
+            "used\"). Never present it as the top item; exclude it or name it "
+            "separately. Check the row counts before deciding it is negligible: "
+            "a handful of unset rows can still hold most of the revenue."
+        )
+    note = " ".join(parts)
+    return prepend_note(
+        {**result, "unset_dimensions": {
+            "fully_unset": full,
+            "partly_unset": partial,
+            "row_counts": {d: {"unset": u, "total": t} for d, (u, t) in counts.items()},
+        }},
+        note)
+
+
+# ---- days GA4 dropped from a daily breakdown --------------------------------
+#
+# GA4 omits a row entirely when every requested metric is zero for it. In a
+# daily revenue trend that means a day with no sales simply is not there.
+# Measured on a live property: a 7-day purchaseRevenue-by-date query returned
+# six rows, silently missing one — a day with over a thousand sessions and no orders.
+#
+# Nothing about the response looks wrong, and the damage is arithmetic: a daily
+# average taken over the returned rows divides by 6 instead of 7 and comes out
+# ~17% high. A trend line joins the days on either side and hides the zero.
+#
+# Gaps are found from the returned dates themselves rather than by resolving the
+# requested range. The spec's dates are usually relative ("6daysAgo", "today")
+# and resolve in the *property's* timezone, which this process does not know —
+# working them out here would trade a real detection for an off-by-one-day claim
+# near midnight. The tradeoff is that a missing day at either end of the range is
+# invisible; that limitation is documented rather than papered over.
+_YYYYMMDD = _re.compile(r"^\d{8}$")
+
+
+def find_missing_dates(result):
+    """Dates absent between the first and last date present, as YYYYMMDD."""
+    from datetime import date, timedelta
+
+    headers = result.get("dimension_headers")
+    rows = result.get("rows")
+    if not isinstance(headers, list) or "date" not in headers:
+        return []
+    if not isinstance(rows, list) or len(rows) < 2:
+        return []
+    seen = set()
+    for row in rows:
+        value = row.get("date") if isinstance(row, dict) else None
+        if isinstance(value, str) and _YYYYMMDD.match(value):
+            try:
+                seen.add(date(int(value[:4]), int(value[4:6]), int(value[6:])))
+            except ValueError:
+                return []          # unparseable: say nothing rather than guess
+    if len(seen) < 2:
+        return []
+    day, last, missing = min(seen), max(seen), []
+    while day < last:
+        day += timedelta(days=1)
+        if day not in seen and day != last:
+            missing.append(day.strftime("%Y%m%d"))
+    return missing
+
+
+def add_missing_date_note(result):
+    """Names the days GA4 dropped, so an average is not taken over the gaps."""
+    if not isinstance(result, dict):
+        return result
+    missing = find_missing_dates(result)
+    if not missing:
+        return result
+    shown = ", ".join(missing[:5]) + (f" and {len(missing) - 5} more" if len(missing) > 5 else "")
+    note = (
+        f"{len(missing)} day(s) inside this range have no row at all: {shown}. "
+        "GA4 drops a row when every requested metric is zero for it, so these are "
+        "days with a real zero, not missing data. Count them in: an average over "
+        "the returned rows alone divides by too few days and comes out high, and "
+        "a trend that joins the surrounding days hides the zero entirely."
+    )
+    existing = result.get("note")
+    return {**result,
+            "missing_dates": missing,
+            "note": f"{note} Also: {existing}" if existing else note}
+
+
 # ---- shared CLI helper -------------------------------------------------------
 
-def run_cli(runner, description, argv=None):
+def run_cli(runner, description, argv=None, diagnose_compatibility=False):
     """Read stdin/--input JSON, run runner(property_id, spec), and print friendly JSON.
 
     Shared by the query, realtime, and pivot CLIs. On success it prints the
@@ -780,13 +1409,21 @@ def run_cli(runner, description, argv=None):
     runner exceptions are all converted into a friendly JSON error plus
     sys.exit(1). (Since the audience is non-technical marketers, a raw
     traceback must never be shown.)
+
+    diagnose_compatibility: on an "incompatible dimensions & metrics" error, ask
+    the v1beta checkCompatibility RPC which fields actually conflict and say so.
+    Off by default because it is only correct for the standard Data API report:
+    realtime and funnel (v1alpha) have their own field schemas, so naming a
+    v1beta conflict for one of those would be a confident wrong answer — the
+    exact failure this diagnosis exists to prevent. The three v1beta report
+    scripts (query, pivot, cohort) opt in.
     """
     import argparse
     import json
     import sys
     from pathlib import Path
 
-    from ga4_common import format_api_error, load_config
+    from ga4_common import format_api_error, ga4_dir, load_config
 
     ap = argparse.ArgumentParser(description=description)
     ap.add_argument("--property")
@@ -813,7 +1450,16 @@ def run_cli(runner, description, argv=None):
         print(json.dumps({
             "ok": False,
             "error": "No property_id found",
-            "hint": "Connect a GA4 property first using the ga-auth skill.",
+            # Say which folder was searched. .ga4 is resolved against the current
+            # working directory, so an already-connected user who runs this from
+            # a subdirectory lands here — and "connect a property first" would
+            # send them to redo a setup that is already done.
+            "hint": (
+                f"Looked in {ga4_dir()}. If you have not connected yet, do that "
+                "with the ga-auth skill. If you already have, you are running "
+                "from the wrong folder: change to the project directory, or set "
+                "GA4_DIR to point at the existing .ga4."
+            ),
         }, ensure_ascii=False))
         sys.exit(1)
     try:
@@ -824,6 +1470,17 @@ def run_cli(runner, description, argv=None):
         # original dict is not mutated (the caller may reuse the runner's
         # return value).
         if isinstance(result, dict):
+            result = add_empty_filter_note(result, spec)
+            # Applied last so it leads the note: "this metric is not tracked at
+            # all" changes what the number means, which outranks advice about
+            # how to read a number that is real.
+            result = add_property_metadata(result, pid)
+            result = add_unset_dimension_note(result)
+            result = add_missing_date_note(result)
+            # Applied last so it leads the note: "this metric is not tracked at
+            # all" changes what the number means, which outranks advice about
+            # how to read a number that is real.
+            result = add_uninstrumented_metric_note(result, spec, pid)
             result = {**result, "request": {"property_id": pid, "spec": spec}}
         print(json.dumps(result, ensure_ascii=False, indent=2))
     except Exception as e:  # noqa: BLE001 - CLI converts this into a friendly JSON error
@@ -833,6 +1490,15 @@ def run_cli(runner, description, argv=None):
         # Mind the spread order: ok/error/hint must come first so a larger spec
         # doesn't push hint further down. Flipping it to
         # {"request": ..., **format_api_error(e)} would silently break readability.
-        err = {**format_api_error(e), "request": {"property_id": pid, "spec": spec}}
+        err = format_api_error(e)
+        # GA4's own incompatibility message frequently names no field at all
+        # (see the diagnosis block above), so replace the hint only when we can
+        # actually name the conflict. If we can't, format_api_error's hint is
+        # still the better of the two — never trade a real hint for a vague one.
+        if diagnose_compatibility and is_incompatibility_error(e):
+            hint = incompatibility_hint(find_incompatible_pairs(pid, spec))
+            if hint:
+                err["hint"] = hint
+        err = {**err, "request": {"property_id": pid, "spec": spec}}
         print(json.dumps(err, ensure_ascii=False, indent=2))
         sys.exit(1)

@@ -323,7 +323,16 @@ def run_cohort_report(property_id, spec, client=None):
 # ---- CLI ----------------------------------------------------------------
 
 def main(argv=None):
-    run_cli(run_cohort_report, "GA4 Data API runReport(cohort)", argv)
+    # diagnose_compatibility is on because a cohort report *is* a v1beta
+    # runReport, so if GA4 ever raises the incompatibility error here the
+    # diagnosis is correct by construction (it asks GA4, it doesn't guess).
+    # Verified reachable for query and pivot; NOT verified for cohort — this
+    # script's own "cohort reports only accept cohort metrics" check rejects the
+    # mixed-metric case before the API sees it, and mixing item/campaign/channel
+    # dimensions into a real cohortSpec was tried and simply succeeds. So treat
+    # this as unexercised rather than confirmed: if it needs changing later,
+    # find a failing cohort request first instead of reasoning about it.
+    run_cli(run_cohort_report, "GA4 Data API runReport(cohort)", argv, diagnose_compatibility=True)
 
 
 if __name__ == "__main__":

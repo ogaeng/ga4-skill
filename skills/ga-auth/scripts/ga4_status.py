@@ -186,10 +186,29 @@ def _property_configured(value) -> bool:
     return bool(value) and str(value).strip().isdigit()
 
 
+# .ga4 is resolved against the *current working directory* (or GA4_DIR), so
+# running from a subdirectory makes every field below report false at once:
+# not logged in, no OAuth client, no venv, no dependencies. That reads as "the
+# whole setup is broken" and sends the user to redo the OAuth setup — long,
+# painful, and aimed at the wrong problem, when the only fault is where the
+# command was run from. Reporting the resolved path makes the diagnosis explain
+# itself. Duplicated verbatim in ga4/scripts/ga_journey.py; fix both together.
+def _dir_hint(d) -> str:
+    return (
+        f"No .ga4 directory at {d}. If you have not connected yet, that is "
+        "expected — the ga-auth skill creates it. If you have already connected, "
+        "you are running from the wrong folder: change to the project directory, "
+        "or set GA4_DIR to point at the existing .ga4."
+    )
+
+
 def build_status() -> dict:
     cfg = load_config() or {}
-    venv_python = ga4_dir() / "venv" / "bin" / "python"
+    d = ga4_dir()
+    venv_python = d / "venv" / "bin" / "python"
     status = {
+        "ga4_dir": str(d),
+        "ga4_dir_present": d.is_dir(),
         "oauth_client_present": oauth_client_path().exists(),
         "token_present": has_stored_token(),
         "property_configured": _property_configured(cfg.get("property_id")),
@@ -197,6 +216,8 @@ def build_status() -> dict:
         "venv_present": venv_python.exists(),
     }
     status.update(dependency_status(venv_python))
+    if not status["ga4_dir_present"]:
+        status["hint"] = _dir_hint(d)
     return status
 
 

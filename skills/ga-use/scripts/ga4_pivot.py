@@ -215,7 +215,7 @@ def run_pivot_report(property_id, spec, client=None):
 # ---- CLI ----------------------------------------------------------------
 
 def main(argv=None):
-    run_cli(run_pivot_report, "GA4 Data API runPivotReport", argv)
+    run_cli(run_pivot_report, "GA4 Data API runPivotReport", argv, diagnose_compatibility=True)
 
 
 if __name__ == "__main__":

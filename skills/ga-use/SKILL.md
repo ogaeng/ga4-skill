@@ -109,10 +109,35 @@ The audience is **non-technical marketers**:
   per-axis, so this goes in `pivots[].order_bys` / `pivots[].limit`.)
 - **Do not sum rows to get a total.** Metrics ending in `~Users`, `sessions`, rates, and
   averages are deduplicated values — summing per-dimension rows inflates them beyond the
-  real total (observed: daily `activeUsers` summed to 1,000 vs. the actual monthly 900
-  — a 13% overcount). If the response carries `non_additive_metrics`/`note`, this applies.
+  real total (measured on a live property: summing daily `activeUsers` over a month came
+  out 13% above the true total). If the response carries `non_additive_metrics`/`note`, this applies.
   If you need a total, **query once more** with the same period but no `dimensions`.
   Count-type metrics like `eventCount` can be safely summed.
+- **Always state the currency with revenue.** The response's `metadata.currency_code` is the
+  property's reporting currency — **never assume it matches the country or the language you
+  are speaking.** A live property on `Asia/Seoul` time reports in USD; reading those figures
+  as won is out by roughly 1300x, and nothing else in the response hints at it.
+  `metadata.time_zone` is the property's timezone, which is what "today" resolves against.
+- **`metadata` can say the numbers aren't quotable.** `sampling: true` means they are
+  estimates from a subset — say so, and don't call small gaps between them real.
+  `subject_to_thresholding: true` means GA4 withheld rows for privacy, so totals are a lower
+  bound. `data_loss_from_other_row: true` means values were collapsed into `(other)` and the
+  breakdown is missing an unknown tail.
+- **A daily series can be missing days.** GA4 drops a row when every requested metric is
+  zero for it, so a zero-sales day vanishes from a revenue-by-date query. If the response
+  carries `missing_dates`, those days are **real zeros**, not missing data — include them
+  when averaging (dividing by the returned rows alone runs high) and don't let a trend line
+  join across them.
+- **`(not set)` is not a category.** If the response carries `unset_dimensions`, GA4 received
+  no value for those rows. Never report it as the top item — on a live property "top coupons
+  by revenue" ranks `(not set)` first, meaning "no coupon was used". When a dimension is
+  listed under `fully_unset`, no row has a value at all: the event fires but the site never
+  attaches that parameter, so report a tracking gap rather than a breakdown.
+- **A zero can mean "never tracked".** If the response carries `uninstrumented_metrics`,
+  the metric reads 0 because the event behind it has never been recorded on this property —
+  not because nothing happened. Report it as a tracking gap ("the site never sends the
+  `refund` event"), **never as a business result** ("there were no refunds"). The second one
+  ends the conversation with a false fact the marketer will act on.
 - **Period comparison**: give `date_ranges` two periods and a `dateRange` column shows the
   per-range comparison.
 - **Filters**: `dimension_filter` (compound and/or/not, partial match, lists), `metric_filter`
