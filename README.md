@@ -2,6 +2,8 @@
 
 **English** · [한국어](./README.ko.md)
 
+[![skills.sh](https://skills.sh/b/ogaeng/ga4-skill)](https://skills.sh/ogaeng/ga4-skill)
+
 **Four agent skills that let marketers — not developers — connect to Google Analytics 4,
 manage an event taxonomy, and analyze data by just asking.**
 

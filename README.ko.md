@@ -2,6 +2,8 @@
 
 [English](./README.md) · **한국어**
 
+[![skills.sh](https://skills.sh/b/ogaeng/ga4-skill)](https://skills.sh/ogaeng/ga4-skill)
+
 **비개발자 마케터가 gcloud·SQL·JSON 없이 대화만으로 GA4에 연결하고, 이벤트 정의서를
 관리하고, 데이터를 분석하게 하는 에이전트 스킬 4종.**
 
