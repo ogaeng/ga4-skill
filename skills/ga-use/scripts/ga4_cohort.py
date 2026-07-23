@@ -313,11 +313,27 @@ def build_cohort_request(property_id, spec):
 
 # ---- execution --------------------------------------------------------------
 
+# A cohort report always carries the auto-injected cohort/cohortNthWeek
+# dimensions, so the generic "query again with no dimensions" remedy is
+# impossible here. Give cohort-accurate guidance instead: cohortTotalUsers is
+# the fixed cohort size repeated on every row, and summing cohortActiveUsers
+# across offsets is the documented way to get a cumulative figure (SKILL.md),
+# not an error — it just counts a user active in several offsets more than once.
+_COHORT_NON_ADDITIVE_REMEDY = (
+    "In a cohort these are per-offset values: cohortTotalUsers is the fixed size of "
+    "each cohort — identical across that cohort's offset rows (and differs between "
+    "cohorts when several are compared), so read it per cohort rather than summing; "
+    "summing cohortActiveUsers across offsets gives cumulative return activity (a "
+    "user active in several offsets is counted in each), not a distinct-user total. "
+    "There is no dimension-free cohort report to fall back to."
+)
+
+
 def run_cohort_report(property_id, spec, client=None):
     if client is None:
         client = get_data_client()
     resp = client.run_report(build_cohort_request(property_id, spec))
-    return shape_report_response(resp)
+    return shape_report_response(resp, non_additive_remedy=_COHORT_NON_ADDITIVE_REMEDY)
 
 
 # ---- CLI ----------------------------------------------------------------

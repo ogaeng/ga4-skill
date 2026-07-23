@@ -212,7 +212,9 @@ echo '<request JSON>' | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_piv
 - Requesting `metric_aggregations` (`TOTAL`, `MINIMUM`, `MAXIMUM`, `COUNT`) adds `aggregates`
   rows (totals, etc.) to the response — but only when `pivots` has 2 or more entries. Confirmed
   in practice: with a single pivot, GA4 silently returns no `aggregates` at all (no error). Add a
-  second pivot over any dimension to unlock it.
+  second pivot over any dimension to unlock it. If you request `metric_aggregations` on a single
+  pivot, the response now carries a `note` saying the total was silently dropped and how to fix
+  it — don't hand-sum the rows for the total instead (a deduplicated metric would come out high).
 - The response's `pivot_axes` is **per-axis** truncation info (`returned_values`,
   `total_row_count`, `truncated`, in the same order as `pivots`). If any axis was truncated,
   the top-level `truncated` also becomes true, so describe that axis as "based on the top N"

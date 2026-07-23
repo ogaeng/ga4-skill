@@ -641,11 +641,24 @@ def _add_response_metadata(out, resp):
     return out
 
 
-def _add_non_additive_note(out, dim_headers, met_headers):
+# The default remedy assumes a runReport where dropping `dimensions` yields a
+# single grand-total row. That escape hatch does not exist for every report
+# type: a cohort report always carries auto-injected `cohort`/`cohortNthWeek`
+# dimensions, so "query again with no dimensions" is impossible there. Callers
+# that need different guidance pass their own remedy (see run_cohort_report).
+_DEFAULT_NON_ADDITIVE_REMEDY = (
+    "If you need a true total, query again for the same period with no dimensions."
+)
+
+
+def _add_non_additive_note(out, dim_headers, met_headers,
+                           remedy=_DEFAULT_NON_ADDITIVE_REMEDY):
     """Attach a warning when a dimension-split result contains non-additive metrics.
 
     With no dimensions (a single total row), there's nothing to sum, so this
-    is skipped.
+    is skipped. `remedy` is the closing sentence telling the reader how to get a
+    correct total — the default fits runReport; cohort overrides it because its
+    dimensions cannot be dropped.
     """
     if not dim_headers:
         return
@@ -656,7 +669,7 @@ def _add_non_additive_note(out, dim_headers, met_headers):
     prepend_note(out, (
         "The following metrics are deduplicated values, so summing rows overstates the true total: "
         f"{', '.join(found)}. "
-        "If you need a true total, query again for the same period with no dimensions."
+        f"{remedy}"
     ))
     # There are two groups of "note" producers. This is one of the *shaping*
     # producers, which run inside shape_report_response / shape_funnel_response
@@ -682,12 +695,15 @@ def _add_non_additive_note(out, dim_headers, met_headers):
     # this mechanically (test_no_producer_bypasses_prepend_note).
 
 
-def shape_report_response(resp):
+def shape_report_response(resp, non_additive_remedy=_DEFAULT_NON_ADDITIVE_REMEDY):
     """Shape a RunReportResponse/RunRealtimeReportResponse into a common dict.
 
     Both response types share the same dimension_headers/metric_headers/rows
     structure, so reading by header index works for both. (pure Python — no
     google types needed)
+
+    `non_additive_remedy` is forwarded to the non-additive-metrics note; cohort
+    passes a cohort-specific one because its dimensions cannot be dropped.
 
     The response's row_count is 'the total number of matching rows', which
     differs from the row count actually returned once limit truncates rows.
@@ -711,7 +727,7 @@ def shape_report_response(resp):
         out["total_row_count"] = total
         out["truncated"] = True
     _add_response_metadata(out, resp)
-    _add_non_additive_note(out, dim_headers, met_headers)
+    _add_non_additive_note(out, dim_headers, met_headers, remedy=non_additive_remedy)
     # A no-dimension metrics-only query over a period/filter with zero
     # matching data comes back with headers AND rows both empty — GA4 omits
     # the usual single "totals" row entirely rather than returning one row
@@ -787,6 +803,36 @@ def shape_pivot_response(resp):
         if any(a["truncated"] for a in axes):
             out["truncated"] = True
     return out
+
+
+def add_pivot_aggregation_note(result, spec):
+    """Warn when metric_aggregations was requested but GA4 silently returned none.
+
+    GA4 only populates the aggregates rows when `pivots` has 2 or more entries;
+    with a single pivot it returns no aggregates and no error, so a requested
+    total simply vanishes from the response (confirmed live). SKILL.md and the
+    analysis guide document the trap, but nothing warned the reader when they
+    actually hit it — the breakdown came back looking complete with the total
+    silently absent. Rather than reject (the per-cell rows are valid and useful),
+    flag it and name the fix. Takes the request spec because the shaped response
+    alone cannot tell "no aggregates requested" from "aggregates dropped".
+    """
+    if not isinstance(result, dict) or not isinstance(spec, dict):
+        return result
+    pivots = spec.get("pivots")
+    if not isinstance(pivots, list) or len(pivots) >= 2:
+        return result
+    wants_agg = any(isinstance(p, dict) and p.get("metric_aggregations") for p in pivots)
+    if not wants_agg or result.get("aggregates"):
+        return result
+    return prepend_note(result, (
+        "metric_aggregations was requested but pivots has only one axis, so GA4 "
+        "returned no aggregates row and no error — the requested total is absent "
+        "from this response. GA4 fills aggregates only with 2 or more pivot axes. "
+        "To get the total, add a second pivot axis over any dimension and re-run; "
+        "do not hand-sum the rows instead, since a deduplicated metric (users, "
+        "sessions) would come out too high."
+    ))
 
 
 def _shape_funnel_sub(sub):
@@ -929,6 +975,36 @@ def shape_funnel_response(resp, step_names=None):
     for sub in ("funnel_table", "funnel_visualization"):
         if out.get(sub) is not None:
             _flag_reserved_total_rows(out[sub])
+
+    # _flag_reserved_total_rows writes its detail note and reserved_total_row_indexes
+    # INTO the sub-report, because those indexes are relative to that sub's own rows.
+    # But every other warning on the funnel path — the missing-steps note below and
+    # the pipeline's unsettled/metadata notes — lands on the top-level `note`, which
+    # is what a summarising model reads first (see prepend_note's docstring on why a
+    # buried point gets dropped). A reserved-total warning left only inside the
+    # sub-report is the one most likely to be missed, and it guards the exact mistake
+    # the mechanism exists to prevent: reading RESERVED_TOTAL as a category, or
+    # summing across it to a doubled total. So surface a pointer at the top level too;
+    # the authoritative indexes stay in the sub-report. (This and the missing-steps
+    # note don't collide: a breakdown produces the reserved rows but suppresses
+    # step_names, so only one of the two ever fires.)
+    flagged = [sub for sub in ("funnel_table", "funnel_visualization")
+               if out.get(sub) and out[sub].get("reserved_total_row_indexes")]
+    if flagged:
+        # Passive voice ("are mixed into") sidesteps subject/verb agreement when
+        # both subs are flagged (a TRENDED breakdown). Deliberately does NOT say
+        # "never sum across them": RESERVED_(other) is the collapsed long tail and
+        # DOES belong in a total (only RESERVED_TOTAL must be left out of a manual
+        # sum). The per-row detail lives in the sub-report note, so the pointer
+        # defers there rather than over-claiming here.
+        prepend_note(out, (
+            "GA4 aggregate rows (RESERVED_TOTAL / RESERVED_(other)) are mixed into "
+            f"the breakdown values in {' and '.join(flagged)} — exclude them before "
+            "ranking or totalling the breakdown. See that sub-report's note and "
+            "reserved_total_row_indexes for which rows they are and how each behaves "
+            "(a RESERVED_TOTAL already equals the sum of its neighbours, so adding it "
+            "in doubles the total)."
+        ))
 
     table_out = out.get("funnel_table")
     if step_names and table_out is not None:
@@ -1811,11 +1887,12 @@ def add_unset_dimension_note(result):
         listed = ", ".join(f"{dim} ({counts[dim][0]} of {counts[dim][1]} rows)"
                            for dim in partial)
         parts.append(
-            f"\"(not set)\" appears in {listed}. It is not a category — it means "
-            "GA4 got no value for those rows (for a coupon, \"no coupon was "
-            "used\"). Never present it as the top item; exclude it or name it "
-            "separately. Check the row counts before deciding it is negligible: "
-            "a handful of unset rows can still hold most of the revenue."
+            f"Unset rows (empty, \"(not set)\", or \"(not provided)\") appear in "
+            f"{listed}. That is not a category — it means GA4 got no value for those "
+            "rows (e.g. an unset coupon means \"no coupon was used\"). Never present "
+            "it as the top item; exclude it or name it separately. Check the row "
+            "counts before deciding it is negligible: a handful of unset rows can "
+            "still hold most of the metric's total."
         )
     note = " ".join(parts)
     return prepend_note(
@@ -1876,6 +1953,19 @@ def find_missing_dates(result):
                                    or meta.get("subject_to_thresholding")):
         return []
     if not isinstance(headers, list) or "date" not in headers:
+        return []
+    # With 2+ date ranges GA4 attaches a `dateRange` dimension and returns the
+    # full date x range cross product, filling 0 outside each range. The dates
+    # then present span the UNION of all ranges, so a day sitting in the gap
+    # between two disjoint ranges (or otherwise outside them) is absent from
+    # min..max yet was never inside any requested range — flagging it as "a real
+    # zero, count it in" is false. Confirmed live: ranges 20-22 and 16-18 flagged
+    # the 19th, which belongs to neither. Per-range grouping can't rescue this:
+    # the zero-filled cross rows put every union date into every range's group,
+    # so each group shows the same phantom gap. add_period_comparison_notes (the
+    # cross-product warning) already gives the right guidance for this shape, so
+    # say nothing here rather than assert a zero that isn't one.
+    if "dateRange" in headers:
         return []
     if not isinstance(rows, list) or len(rows) < 2:
         return []

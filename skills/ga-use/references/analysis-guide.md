@@ -616,10 +616,13 @@ ambiguous. If a marketer asks about those, check the taxonomy for the parameter 
 > Measured live, a device breakdown came back as `RESERVED_TOTAL`=392, `mobile`=235,
 > `desktop`=155, `tablet`=2 — the total sitting in the same `rows` list as its own parts.
 > Two quiet ways to get this wrong: reporting `RESERVED_TOTAL` as a device category, or
-> adding the rows up and landing on exactly twice the real figure. The response now carries
-> `reserved_total_row_indexes` and a `note` naming those rows — exclude them before ranking
-> or totalling. (Pivot has the same reserved values but keeps them in a separate
-> `aggregates` key, so only the funnel needs this care.)
+> adding the rows up and landing on exactly twice the real figure. The affected sub-report
+> (`funnel_table` and/or `funnel_visualization`) carries `reserved_total_row_indexes` and a
+> detail `note` naming those rows — the indexes are relative to that sub's own `rows`, so they
+> live inside it. The **top-level `note` also carries a pointer** to the flagged sub-report, so
+> a reader scanning only the top-level note (where every other warning lands) still sees it —
+> exclude those rows before ranking or totalling. (Pivot has the same reserved values but keeps
+> them in a separate `aggregates` key, so only the funnel needs this care.)
 
 ### Cart-to-purchase funnel, filtered to one device (`ga4_funnel.py`)
 The natural-looking mistake is mixing a step's `field`/`event_name` mode with a top-level `and` —
@@ -640,7 +643,9 @@ now caught locally with a message naming the fix if you get it backwards.
 `metric_aggregations: ["TOTAL"]` only populates the `aggregates` array when `pivots` has **2 or
 more entries** (confirmed live: with a single pivot, GA4 returns an empty `aggregates` with no
 error — it silently looks like the option did nothing). Add a second pivot over any dimension —
-even one you don't otherwise care about — to unlock it:
+even one you don't otherwise care about — to unlock it. When `metric_aggregations` is requested on
+a single pivot, the response now carries a `note` naming this and the fix, so the silently-dropped
+total doesn't pass unnoticed:
 ```bash
 echo '{"dimensions":["itemCategory","deviceCategory"],"metrics":["itemRevenue"],"pivots":[{"field_names":["itemCategory"],"limit":10,"order_bys":[{"metric":"itemRevenue","desc":true}],"metric_aggregations":["TOTAL"]},{"field_names":["deviceCategory"],"limit":5}],"date_ranges":[{"start_date":"30daysAgo","end_date":"yesterday"}]}' \
   | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_pivot.py

@@ -28,6 +28,7 @@ from ga4_reporting import (
     check_spec_keys,
     run_cli,
     shape_pivot_response,
+    add_pivot_aggregation_note,
 )
 
 
@@ -208,7 +209,7 @@ def run_pivot_report(property_id, spec, client=None):
     if client is None:
         client = get_data_client()
     resp = client.run_pivot_report(build_pivot_request(property_id, spec))
-    return shape_pivot_response(resp)
+    return add_pivot_aggregation_note(shape_pivot_response(resp), spec)
 
 
 # ---- CLI ----------------------------------------------------------------
