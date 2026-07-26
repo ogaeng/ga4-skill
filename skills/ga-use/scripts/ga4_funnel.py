@@ -24,10 +24,14 @@ from ga4_reporting import (
     DEFAULT_RANGE,
     DIMENSION_LEAF_KEYS,
     as_bool,
+    as_positive_int,
     build_date_ranges,
     filter_value,
     check_spec_keys,
     reject_stray_leaf_keys,
+    require_in_list_values,
+    require_name_string,
+    require_single_filter_value,
     run_cli,
     shape_funnel_response,
 )
@@ -93,12 +97,15 @@ def _field_leaf(node):
         StringFilter,
     )
 
-    field = node["field"]
+    field = require_name_string(
+        node["field"],
+        "funnel step's field",
+        '{"field": "deviceCategory", "value": "mobile"} — "field" is a plain '
+        "name string, not an object.",
+    )
     case_sensitive = as_bool(node.get("case_sensitive"), "case_sensitive")
     if "in_list" in node:
-        values = node["in_list"]
-        if not isinstance(values, (list, tuple)):
-            raise ValueError(f"in_list must be a list of values: {values!r}")
+        values = require_in_list_values(node["in_list"])
         ff = FunnelFieldFilter(
             field_name=field,
             in_list_filter=InListFilter(
@@ -109,6 +116,8 @@ def _field_leaf(node):
         return FunnelFilterExpression(funnel_field_filter=ff)
     if "value" not in node:
         raise ValueError(f"field definition requires value or in_list: {node!r}")
+    value = filter_value(node["value"], "step filter value")
+    require_single_filter_value(value, "step filter value")
     match = node.get("match_type", "EXACT")
     try:
         match_type = StringFilter.MatchType[match]
@@ -121,7 +130,7 @@ def _field_leaf(node):
         field_name=field,
         string_filter=StringFilter(
             match_type=match_type,
-            value=str(filter_value(node["value"], "step filter value")),
+            value=str(value),
             case_sensitive=case_sensitive,
         ),
     )
@@ -131,8 +140,14 @@ def _field_leaf(node):
 def _event_leaf(node):
     from google.analytics.data_v1alpha.types import FunnelEventFilter, FunnelFilterExpression
 
+    event_name = require_name_string(
+        node["event_name"],
+        "funnel step's event_name",
+        '{"event_name": "purchase"} — "event_name" is a plain name string, '
+        "not an object.",
+    )
     return FunnelFilterExpression(
-        funnel_event_filter=FunnelEventFilter(event_name=node["event_name"])
+        funnel_event_filter=FunnelEventFilter(event_name=event_name)
     )
 
 
@@ -195,6 +210,11 @@ def _step(s):
     name = s.get("name")
     if not name:
         raise ValueError(f"step requires name: {s!r}")
+    name = require_name_string(
+        name,
+        "step's name",
+        '"name": "Purchase" — a plain string, not an object.',
+    )
     modes = [k for k in ("event_name", "field", "filter_expression") if k in s]
     if len(modes) != 1:
         raise ValueError(
@@ -311,13 +331,18 @@ def build_funnel_request(property_id, spec):
         dim = bd.get("dimension")
         if not dim:
             raise ValueError("funnel_breakdown requires dimension.")
+        dim = require_name_string(
+            dim,
+            "funnel_breakdown's dimension",
+            '"dimension": "deviceCategory" — a plain name string, not an object.',
+        )
         fb_kwargs = {"breakdown_dimension": Dimension(name=dim)}
         if "limit" in bd:
-            fb_kwargs["limit"] = bd["limit"]
+            fb_kwargs["limit"] = as_positive_int(bd["limit"], "funnel_breakdown's limit")
         kwargs["funnel_breakdown"] = FunnelBreakdown(**fb_kwargs)
 
     if "limit" in spec:
-        kwargs["limit"] = spec["limit"]
+        kwargs["limit"] = as_positive_int(spec["limit"], "limit")
 
     return RunFunnelReportRequest(**kwargs)
 

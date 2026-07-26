@@ -22,6 +22,7 @@ google types are lazily imported inside functions (response shaping is pure Pyth
 # In particular, the official GA4 REST docs use camelCase (dateRanges, dimensionFilter,
 # orderBys), but these scripts only read snake_case. That's the most common mistake,
 # so we call it out separately.
+import math
 import re as _re
 
 _CAMEL_BOUNDARY = _re.compile(r"(?<!^)(?=[A-Z])")
@@ -102,13 +103,90 @@ def filter_value(v, where):
     return v
 
 
+def as_number(v, where):
+    """Read a numeric filter value, rejecting quoted numbers, booleans, and objects.
+
+    float("100") is 100.0 and float(True) is 1.0, so a quoted number or a boolean
+    used to slip through silently converted — the same trap as_int closes for
+    integer fields (proto coerces "10" to 10). A genuinely non-numeric string then
+    leaked a raw "could not convert string to float: 'banana'" with no field name.
+    JSON has real numbers, so a non-number here is always a mistake worth naming.
+    bool is a subtype of int, so it is excluded explicitly rather than read as 1/0.
+    NaN and Infinity pass isinstance(float) — Python's json module parses those
+    literals by default — but GA4 has no such comparison value, so a non-finite
+    number is rejected here instead of dying later as an opaque API 400.
+    Returns the original number so callers can still compare it (e.g. a between
+    range check) before it becomes a NumericValue.
+    """
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        raise ValueError(
+            f"{where} must be a finite number (a plain JSON number): {v!r}. "
+            'Write it without quotes — e.g. 100, not "100" — and not NaN or Infinity.'
+        )
+    return v
+
+
 def numeric_value(v):
     from google.analytics.data_v1beta.types import NumericValue
 
-    # bool is a subtype of int, so exclude it explicitly
-    if isinstance(v, int) and not isinstance(v, bool):
+    # Callers run as_number first, so v is a real int/float (bool already
+    # excluded there). int64 for whole numbers, double otherwise.
+    if isinstance(v, int):
         return NumericValue(int64_value=v)
-    return NumericValue(double_value=float(v))
+    return NumericValue(double_value=v)
+
+
+def numeric_filter_value(v, where):
+    """A metric-filter comparison value: reject null (filter_value) and anything
+    non-numeric (as_number) in one call, returning the validated number so every
+    numeric leaf checks the same way."""
+    return as_number(filter_value(v, where), where)
+
+
+def require_in_list_values(values):
+    """Validate an in_list filter node: a list whose entries are all scalar.
+
+    Shared by every filter leaf (runReport dimension filters, funnel step
+    filters): the filter syntax is common to the five report scripts, so the
+    rule lives here instead of per-leaf.
+
+    A string would silently be split character-by-character into a bogus
+    filter, so reject it explicitly. Each entry is stringified by the caller —
+    a number like 123 legitimately becomes "123" since dimension values are
+    text — but a nested list/tuple/dict is a mistake str() would render as
+    "{'x': 1}" / "('b', 'c')", a value that matches nothing (measured live).
+    Reject it rather than build a silently-empty filter. Tuples are
+    unreachable from JSON stdin, but other paths treat them as live input, so
+    reject them here too for consistency. bool is deliberately left scalar
+    (str(True)="True"): dimension values are free text, so this is lenient by
+    choice, not an oversight.
+    """
+    if not isinstance(values, (list, tuple)):
+        raise ValueError(f"in_list must be a list of values: {values!r}")
+    bad = [v for v in values if isinstance(v, (list, tuple, dict))]
+    if bad:
+        raise ValueError(
+            f"in_list entries must be scalar values (strings or numbers): {bad!r}"
+        )
+    return values
+
+
+def require_single_filter_value(value, where):
+    """Reject a container where a single filter value was meant.
+
+    A list/dict here is almost always an in_list mistaken for a single value:
+    str() would turn it into "['purchase', 'refund']" and silently match
+    nothing — measured live, a confident 0-row answer that reads as "no
+    events matched". Point at in_list instead of returning that wrong zero.
+    Shared by the runReport and funnel filter leaves (same syntax, one rule).
+    """
+    if isinstance(value, (list, tuple, dict)):
+        raise ValueError(
+            f"{where} must be a single value, not {value!r}. "
+            'To match several values at once, use in_list: '
+            '{"field": ..., "in_list": [...]}.'
+        )
+    return value
 
 
 def _dimension_leaf(node):
@@ -121,14 +199,15 @@ def _dimension_leaf(node):
     # warns that only snake_case is read — but that protection lived only in
     # the top-level check_spec_keys, never in the filter leaves.
     check_spec_keys(node, DIMENSION_LEAF_KEYS, script="dimension filter condition")
-    field = node["field"]
+    field = require_name_string(
+        node["field"],
+        "dimension filter's field",
+        '{"field": "eventName", "value": "purchase"} — "field" is a plain '
+        "name string, not an object.",
+    )
     case_sensitive = as_bool(node.get("case_sensitive"), "case_sensitive")
     if "in_list" in node:
-        values = node["in_list"]
-        # A string would silently be split character-by-character into a bogus
-        # filter, so reject it explicitly.
-        if not isinstance(values, (list, tuple)):
-            raise ValueError(f"in_list must be a list of values: {values!r}")
+        values = require_in_list_values(node["in_list"])
         return FilterExpression(filter=Filter(
             field_name=field,
             in_list_filter=Filter.InListFilter(
@@ -138,6 +217,8 @@ def _dimension_leaf(node):
         ))
     if "value" not in node:
         raise ValueError(f"dimension filter requires value: {node!r}")
+    value = filter_value(node["value"], "dimension filter value")
+    require_single_filter_value(value, "dimension filter value")
     match = node.get("match_type", "EXACT")
     try:
         match_type = Filter.StringFilter.MatchType[match]
@@ -150,7 +231,7 @@ def _dimension_leaf(node):
         field_name=field,
         string_filter=Filter.StringFilter(
             match_type=match_type,
-            value=str(filter_value(node["value"], "dimension filter value")),
+            value=str(value),
             case_sensitive=case_sensitive,
         ),
     ))
@@ -160,16 +241,33 @@ def _metric_leaf(node):
     from google.analytics.data_v1beta.types import Filter, FilterExpression
 
     check_spec_keys(node, METRIC_LEAF_KEYS, script="metric filter condition")
-    metric = node["metric"]
+    metric = require_name_string(
+        node["metric"],
+        "metric filter's metric",
+        '{"metric": "eventCount", "op": ">", "value": 10} — "metric" is a '
+        "plain name string, not an object.",
+    )
     op = node.get("op")
     if op == "between":
         if "from" not in node or "to" not in node:
             raise ValueError(f"between filter requires both from and to: {node!r}")
+        from_v = numeric_filter_value(node["from"], "between's from")
+        to_v = numeric_filter_value(node["to"], "between's to")
+        # An inverted range (from > to) matches nothing, and GA4 answers it with
+        # zero rows and no error (measured live) — the same silent-empty trap as
+        # an inverted cohort window. Name it instead of returning a confident 0.
+        # from == to is a valid single-value match.
+        if from_v > to_v:
+            raise ValueError(
+                f"between's from must be <= to (got from={from_v}, to={to_v}): an "
+                "inverted range matches nothing, and GA4 returns zero rows with no "
+                "error — which reads as 'no events'. Swap the two values."
+            )
         return FilterExpression(filter=Filter(
             field_name=metric,
             between_filter=Filter.BetweenFilter(
-                from_value=numeric_value(filter_value(node["from"], "between's from")),
-                to_value=numeric_value(filter_value(node["to"], "between's to")),
+                from_value=numeric_value(from_v),
+                to_value=numeric_value(to_v),
             ),
         ))
     if "value" not in node:
@@ -179,7 +277,7 @@ def _metric_leaf(node):
             field_name=metric,
             numeric_filter=Filter.NumericFilter(
                 operation=Filter.NumericFilter.Operation["EQUAL"],
-                value=numeric_value(filter_value(node["value"], "metric filter value")),
+                value=numeric_value(numeric_filter_value(node["value"], "metric filter value")),
             ),
         ))
         return FilterExpression(not_expression=eq)
@@ -189,7 +287,7 @@ def _metric_leaf(node):
         field_name=metric,
         numeric_filter=Filter.NumericFilter(
             operation=Filter.NumericFilter.Operation[NUM_OP[op]],
-            value=numeric_value(filter_value(node["value"], "metric filter value")),
+            value=numeric_value(numeric_filter_value(node["value"], "metric filter value")),
         ),
     ))
 
@@ -363,6 +461,26 @@ def require_string_list(value, where, allow_objects=False):
     return items
 
 
+def require_name_string(value, where, example):
+    """Reject a non-string field/metric name before it reaches a proto constructor.
+
+    The raw GA4 API nests these (`{"field_name": "eventName"}`,
+    `{"dimension_name": "date"}`), and anyone translating from the REST docs
+    writes the shorthand with the nested shape — which leaks as
+    "AttributeError: 'ProtoType' object has no attribute 'DESCRIPTOR'" from
+    deep inside proto-plus, meaningless to a marketer and hintless besides.
+    Observed live: an order_bys entry written as
+    {"dimension": {"dimension_name": "date"}} crashed the query with exactly
+    that message.
+    """
+    if not isinstance(value, str):
+        raise ValueError(
+            f"{where} must be a name (string): {value!r}. "
+            f"Write it as a plain name — {example}"
+        )
+    return value
+
+
 def as_bool(value, where, default=False):
     """Read a boolean option, rejecting the truthy-string trap.
 
@@ -382,6 +500,53 @@ def as_bool(value, where, default=False):
         'Note that the string "false" is not the boolean false — it reads as '
         "true and would silently give you the opposite of what you asked for."
     )
+
+
+def as_int(value, where):
+    """Read an integer option, rejecting quoted numbers and objects.
+
+    Proto-plus silently coerces a numeric string ("3" -> 3), so a quoted
+    "limit": "10" slips through unseen — but "banana" leaks as a raw
+    "invalid literal for int() with base 10" and a dict as "'dict' object
+    cannot be interpreted as an integer", neither naming the field that
+    carries the bad value (observed live in ga-use testing, Jul 2026: a
+    cohort's offsets.start: "0" died with exactly that str message). JSON
+    has real numbers, so a non-int here is always a mistake worth naming.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"{where} must be an integer (a plain JSON number): {value!r}. "
+            'Write it without quotes — e.g. 10, not "10".'
+        )
+    return value
+
+
+def check_positive_int(value, where):
+    """Reject limit=0 (GA4 treats it as 'return all rows', which confuses a
+    marketer expecting a bounded top-N and is rarely what was actually asked
+    for). Was previously copy-pasted into ga4_query.py/ga4_realtime.py/
+    ga4_funnel.py/ga4_pivot.py — that duplication is exactly the failure mode
+    it caused: a 5th call site (ga4_cohort.py's own limit) had no local copy
+    and so silently never got this check at all (caught in review, Jul 2026).
+    Centralized here alongside as_int/require_name_string so every future
+    limit field goes through one place.
+    """
+    if value <= 0:
+        raise ValueError(
+            f"{where} must be positive: {value!r}. GA4 treats 0 as 'return all rows', "
+            "which is rarely what you want — use a large number like 10000 instead."
+        )
+    return value
+
+
+def as_positive_int(value, where):
+    """A limit field: integer (as_int) and > 0 (check_positive_int) in one call.
+
+    The composition was repeated at every limit site with the field label
+    stated twice; bundling it makes the label one edit and guarantees a new
+    limit field gets both halves of the check.
+    """
+    return check_positive_int(as_int(value, where), where)
 
 
 DATE_RANGE_KEYS = {"start_date", "end_date", "name"}
@@ -466,10 +631,33 @@ def build_order_bys(specs):
         # of mistake for a while; nested objects like this one never got it.
         check_spec_keys(o, ORDER_BY_KEYS, script="order_bys item")
         desc = as_bool(o.get("desc"), "order_bys item's desc")
+        # Both keys present is ambiguous, and the if/elif below would silently
+        # take "metric" and drop "dimension" — the same quiet ranking change the
+        # check_spec_keys note above warns about, just via a second key instead of
+        # a misspelled one. Funnel steps guard "exactly one of" the same way; a
+        # tiebreak sort is two separate order_bys entries, not both keys in one.
+        if "metric" in o and "dimension" in o:
+            raise ValueError(
+                f"order_bys item takes exactly one of metric or dimension, not both: "
+                f"{o!r}. To sort by a metric with a dimension tiebreak, use two "
+                'entries: [{"metric": ...}, {"dimension": ...}].'
+            )
         if "metric" in o:
-            out.append(OrderBy(metric=OrderBy.MetricOrderBy(metric_name=o["metric"]), desc=desc))
+            name = require_name_string(
+                o["metric"],
+                "order_bys item's metric",
+                '{"metric": "eventCount", "desc": true} — "metric" is a plain '
+                "name string, not an object.",
+            )
+            out.append(OrderBy(metric=OrderBy.MetricOrderBy(metric_name=name), desc=desc))
         elif "dimension" in o:
-            out.append(OrderBy(dimension=OrderBy.DimensionOrderBy(dimension_name=o["dimension"]), desc=desc))
+            name = require_name_string(
+                o["dimension"],
+                "order_bys item's dimension",
+                '{"dimension": "date", "desc": true} — "dimension" is a plain '
+                "name string, not an object.",
+            )
+            out.append(OrderBy(dimension=OrderBy.DimensionOrderBy(dimension_name=name), desc=desc))
         else:
             raise ValueError(f"order_bys item requires a metric or dimension key: {o!r}")
     return out
@@ -975,6 +1163,16 @@ def shape_funnel_response(resp, step_names=None):
     for sub in ("funnel_table", "funnel_visualization"):
         if out.get(sub) is not None:
             _flag_reserved_total_rows(out[sub])
+            # Same unset guard runReport gets, but with the aggregate rows excluded:
+            # RESERVED_TOTAL / RESERVED_(other) are not categories, so leaving them in
+            # would dilute a fully-unset breakdown into "partly unset" (see
+            # find_unset_dimensions). Done after _flag_reserved_total_rows because it
+            # needs the reserved_total_row_indexes that call writes. Reassign the
+            # return value: add_unset_dimension_note builds a new dict (it adds the
+            # unset_dimensions key by spreading), unlike _flag_reserved_total_rows
+            # which mutates in place — discarding it would drop the detection.
+            out[sub] = add_unset_dimension_note(
+                out[sub], exclude_indexes=out[sub].get("reserved_total_row_indexes"))
 
     # _flag_reserved_total_rows writes its detail note and reserved_total_row_indexes
     # INTO the sub-report, because those indexes are relative to that sub's own rows.
@@ -1004,6 +1202,29 @@ def shape_funnel_response(resp, step_names=None):
             "reserved_total_row_indexes for which rows they are and how each behaves "
             "(a RESERVED_TOTAL already equals the sum of its neighbours, so adding it "
             "in doubles the total)."
+        ))
+
+    # Surface a fully-unset breakdown at the top level too, for the same reason the
+    # reserved pointer above exists: "every breakdown row reads (not set)" is a
+    # tracking gap the marketer would otherwise read as a business result, and a
+    # note buried in the sub-report is the one most likely to be skipped. Prepended
+    # after the reserved pointer so it lands above it — a whole-dimension gap is the
+    # more consequential of the two. Partly-unset stays in the sub-report only (a
+    # few unset rows beside real values is the ordinary coupon-style case, not a
+    # gap). funnelStepName is excluded — it is the step label, never a breakdown.
+    unset_subs = [sub for sub in ("funnel_table", "funnel_visualization")
+                  if out.get(sub)
+                  and (out[sub].get("unset_dimensions") or {}).get("fully_unset")]
+    unset_dims = sorted({d for sub in unset_subs
+                         for d in out[sub]["unset_dimensions"]["fully_unset"]
+                         if d != "funnelStepName"})
+    if unset_dims:
+        prepend_note(out, (
+            f"Every breakdown row for {', '.join(unset_dims)} reads \"(not set)\" in "
+            f"{' and '.join(unset_subs)} — GA4 received no value on any of them, so "
+            "this breakdown carries no information. The event is firing but the "
+            "parameter is never attached; report it as a tracking gap, not as a "
+            "result."
         ))
 
     table_out = out.get("funnel_table")
@@ -1487,17 +1708,31 @@ def add_period_comparison_notes(result, spec):
 _DIVIDING_EXPRESSION = _re.compile(r"/")
 
 
+def _metric_requests(spec):
+    """(requested names, {name: expression}) parsed from a spec's metrics list.
+
+    One walk, three consumers: expression_ratio_metrics and the P16/P19
+    expression notes each need both "which names were requested" and "which
+    metrics are expressions". Name extraction delegates to _metric_names so
+    the accepted item shapes (a string entry, or {"name": ...}) stay defined
+    in exactly one place — if a third notation appears, all three consumers
+    learn it at once instead of drifting against each other.
+    """
+    requested = set(_metric_names(spec))
+    expressions = {}
+    for item in (spec.get("metrics") if isinstance(spec, dict) else None) or []:
+        if isinstance(item, dict):
+            name, expression = item.get("name"), item.get("expression")
+            if isinstance(name, str) and isinstance(expression, str):
+                expressions[name] = expression
+    return requested, expressions
+
+
 def expression_ratio_metrics(spec):
     """Names of spec metrics whose expression divides — ratios by construction."""
-    out = []
-    for item in (spec.get("metrics") if isinstance(spec, dict) else None) or []:
-        if not isinstance(item, dict):
-            continue
-        name, expression = item.get("name"), item.get("expression")
-        if isinstance(name, str) and isinstance(expression, str) \
-                and _DIVIDING_EXPRESSION.search(expression):
-            out.append(name)
-    return out
+    _, expressions = _metric_requests(spec)
+    return [name for name, expression in expressions.items()
+            if _DIVIDING_EXPRESSION.search(expression)]
 
 
 def add_expression_ratio_note(result, spec):
@@ -1522,6 +1757,186 @@ def add_expression_ratio_note(result, spec):
         "For an overall figure, run the same expression again with no dimensions "
         "rather than combining these rows."
     )
+
+
+# Every identifier token in an expression (operands are metric names; GA4
+# expression metrics are arithmetic over metrics, so a bare identifier is a
+# metric). Shared by P16 (revenue-operand extraction) and P19 (operand-overlap
+# detection), so "what characters make a metric token" is defined once. Note
+# this splits a custom metric name on its colon — "customEvent:totalRevenue"
+# yields both "customEvent" and "totalRevenue" — so an expression over a
+# custom metric whose tail happens to be a standard revenue name can report a
+# false overlap with that standard metric. That costs at most one unnecessary
+# warning (same heuristic family as P16); whether GA4 expressions even accept
+# custom metrics was not observed either way.
+_EXPRESSION_IDENTIFIERS = _re.compile(r"[A-Za-z][A-Za-z0-9_]*")
+
+
+# An expression that references a REVENUE metric (totalRevenue, purchaseRevenue,
+# itemRevenue, ...) is only actually computed by GA4 when that revenue metric is
+# ALSO requested on its own. Otherwise GA4 returns the revenue metric's raw value
+# under the expression's name — silently. Measured live: with a purchase filter and
+# a deviceCategory breakdown, {"name":"aov","expression":"totalRevenue/eventCount"}
+# came back as ~4.09 billion on mobile (that is totalRevenue itself), not the
+# tens-of-thousands-of-won ratio; adding totalRevenue to `metrics` made the SAME
+# compute correctly. The sort order followed the raw value too, so the whole answer
+# was the numerator mislabeled. Non-revenue operands (eventCount, sessions) compute
+# fine with no extra request (measured: eventCount/sessions alone was exact), so
+# only revenue references are flagged.
+#
+# The detector keys off the "Revenue" suffix as a HEURISTIC for money metrics, and
+# it is deliberately documented as not exhaustive: GA4 has money metrics that do not
+# end in "Revenue" — itemRefundAmount, advertiserAdCost, averageRevenuePerUser — and
+# custom ones named like customEvent:refundAmount, which this will NOT flag (the trap
+# was not measured for those). When an expression uses such a metric, request it
+# alongside the expression too. The suffix was still the right cutoff because every
+# standard *revenue* metric observed shares it, the cost of a missed warning is a
+# silent wrong answer, and the cost of a false positive is only one extra request.
+
+def _revenue_operands(expression):
+    """Revenue metric names referenced in an expression: identifier tokens
+    ending in "Revenue" (the heuristic documented above). Tokenizes with the
+    shared _EXPRESSION_IDENTIFIERS grammar rather than a second regex."""
+    return [token for token in _EXPRESSION_IDENTIFIERS.findall(expression)
+            if token.endswith("Revenue")]
+
+# A bare alias — {"name": "tr", "expression": "totalRevenue"} with no operator —
+# returns the operand's correct value: there is no ratio for GA4 to fail to compute,
+# so warning there would be a false positive (a pure rename comes back right). Only
+# an expression that actually combines operands (has an arithmetic operator) can hit
+# the raw-operand trap. Mirrors how add_expression_ratio_note gates on division.
+_ARITHMETIC_EXPRESSION = _re.compile(r"[+\-*/]")
+
+
+def _revenue_operands_missing_from_request(spec):
+    """{(expression metric name): sorted revenue operands it uses but that were not
+    also requested as standalone metrics}. Only expressions present by name matter;
+    an operand already in `metrics` (string or object form) computes correctly."""
+    requested, expressions = _metric_requests(spec)
+    problems = {}
+    for name, expression in expressions.items():
+        # A bare alias has no ratio to miscompute — skip it (see _ARITHMETIC_EXPRESSION).
+        if not _ARITHMETIC_EXPRESSION.search(expression):
+            continue
+        missing = sorted({m for m in _revenue_operands(expression)
+                          if m != name and m not in requested})
+        if missing:
+            problems[name] = missing
+    return problems
+
+
+def add_expression_revenue_note(result, spec):
+    """Warns that a revenue-based ratio may be the raw numerator, not the ratio.
+
+    Phrased as a strong warning rather than a verdict: the returned value can
+    coincidentally look plausible, and asserting "this is wrong" would be a new
+    confident error. The fix is unambiguous and cheap — request the revenue metric
+    alongside the expression — so the note points straight at it and tells the
+    reader how to recognise the trap (a 'ratio' that reads like a total).
+    """
+    if not isinstance(result, dict):
+        return result
+    headers = result.get("metric_headers")
+    if not isinstance(headers, list):
+        return result
+    problems = {name: missing
+                for name, missing in _revenue_operands_missing_from_request(spec).items()
+                if name in headers}
+    if not problems:
+        return result
+    parts = "; ".join(
+        f"{name} uses {', '.join(missing)}" for name, missing in sorted(problems.items()))
+    note = (
+        f"Check the result before quoting it: {parts}, but that revenue metric was "
+        "not requested on its own. GA4 frequently does NOT evaluate such an "
+        "expression — it returns the revenue metric's raw value under the "
+        "expression's name (measured: a 'totalRevenue/eventCount' average order "
+        "value came back as totalRevenue itself, in the billions, not the "
+        "tens-of-thousands ratio, and even sorted by that raw value). Add the "
+        "revenue metric to `metrics` and re-query to be certain; a 'ratio' that "
+        "reads like a large total is this trap. (This check auto-detects metrics "
+        "ending in 'Revenue'; other money metrics in an expression — itemRefundAmount, "
+        "advertiserAdCost, averageRevenuePerUser — are not flagged, so request them "
+        "alongside the expression too.)"
+    )
+    return prepend_note(
+        {**result, "expression_revenue_operands": problems}, note)
+
+
+def _is_event_scope_revenue(name):
+    """Whether a metric is an event-scope revenue metric — the kind that drifts
+    under sampling+expression (measured live: totalRevenue ≈34.9→2.6 hundred-million
+    and purchaseRevenue likewise, ~13x, with eventCount unchanged). Item-scope
+    revenue does NOT drift (measured: itemRevenue was byte-identical with and without
+    the expression on the same sampled query), and neither do count/dedup metrics
+    (sessions, totalPurchasers, eventCount all unchanged). So the warning is scoped
+    to revenue metrics whose name carries no "item" token — itemRevenue,
+    grossItemRevenue and friends are excluded."""
+    return name.endswith("Revenue") and "item" not in name.lower()
+
+
+def add_expression_sampling_note(result, spec):
+    """Warns when a SAMPLED response mixes an expression metric with a raw metric
+    that the expression references.
+
+    Measured live: with a customUser:user_grade breakdown (which GA4 samples),
+    requesting {"name":"aov","expression":"totalRevenue/eventCount"} ALONGSIDE raw
+    totalRevenue made totalRevenue come back ~13x smaller (≈2.6 vs ≈34.8
+    hundred-million won) than when the expression was omitted — with eventCount
+    unchanged, and deterministically so (same answer on repeat). The identical
+    query on deviceCategory (which is NOT sampled) was perfectly consistent. So
+    under sampling, asking for an expression and one of its operands together can
+    pull the raw operand column onto the sampled footing, and that column silently
+    stops being the true total. The generic sampling note ("estimates; don't trust
+    SMALL gaps") does not cover a 13x discrepancy between two columns of the same
+    response — a reader who trusts the raw column reports a number an order of
+    magnitude off. Tell them to request the raw metric separately (no expression),
+    or narrow the query so sampling does not trigger.
+    """
+    if not isinstance(result, dict):
+        return result
+    if not (result.get("metadata") or {}).get("sampling"):
+        return result
+    headers = result.get("metric_headers")
+    if not isinstance(headers, list):
+        return result
+    requested, expressions = _metric_requests(spec)
+    # A bare alias (no operator) returns the operand as-is by design, so it
+    # can't hit the raw-operand trap — only computing expressions can
+    # (_ARITHMETIC_EXPRESSION is shared with P16's bare-alias gate).
+    expr_refs = {name: set(_EXPRESSION_IDENTIFIERS.findall(expression))
+                 for name, expression in expressions.items()
+                 if _ARITHMETIC_EXPRESSION.search(expression)}
+    if not expr_refs:
+        return result
+    referenced = set().union(*expr_refs.values())
+    # Raw metrics an expression also references — the columns whose value can shift
+    # under sampling. Exclude the expression metrics' own names, restrict to
+    # EVENT-SCOPE revenue metrics (measured live: totalRevenue and purchaseRevenue
+    # shifted ~13x under sampling while itemRevenue and the count/dedup metrics were
+    # byte-identical; see _is_event_scope_revenue), and — mirroring P16 — only
+    # columns actually present in the response.
+    overlap = sorted(m for m in ((referenced & requested) - set(expr_refs))
+                     if _is_event_scope_revenue(m) and m in headers)
+    if not overlap:
+        return result
+    # Name only the expressions that actually reference an overlapping operand, so
+    # with several expressions the note doesn't imply they all use it.
+    overlap_set = set(overlap)
+    using = sorted(n for n, refs in expr_refs.items() if refs & overlap_set)
+    note = (
+        f"This response is sampled AND mixes a computed expression "
+        f"({', '.join(using)}) with the raw metric(s) it uses "
+        f"({', '.join(overlap)}). Measured live, under sampling that combination can "
+        "make the raw column come back far smaller than its true total — the same "
+        "query without the expression returned a roughly 13x larger revenue, with the "
+        "event count unchanged — which appears to pull the raw value onto the sampled "
+        f"footing. Do not quote {', '.join(overlap)} from THIS response: request it in "
+        "a separate query with no expression, or narrow the period/dimension so "
+        "sampling does not trigger."
+    )
+    return prepend_note(
+        {**result, "expression_sampling_overlap": overlap}, note)
 
 
 # ---- zero rows behind a filter ----------------------------------------------
@@ -1837,7 +2252,7 @@ def add_uninstrumented_metric_note(result, spec, property_id):
 UNSET_DIMENSION_VALUES = frozenset({"(not set)", "(not provided)", ""})
 
 
-def find_unset_dimensions(result):
+def find_unset_dimensions(result, exclude_indexes=()):
     """(fully unset dimensions, partly unset dimensions, {dim: (unset, total)}).
 
     The row counts come along because "some rows are unset" spans two very
@@ -1849,15 +2264,25 @@ def find_unset_dimensions(result):
     here would mean summing rows, which is wrong for the non-additive metrics
     this module already warns about. So report the counts and let the reader
     decide whether to look.
+
+    exclude_indexes names rows to skip before counting. A funnel breakdown mixes
+    GA4 aggregate rows (RESERVED_TOTAL / RESERVED_(other)) in among the real
+    breakdown values, and those are not categories; counting them would dilute a
+    fully-unset dimension into a "partly unset" one. Measured on a live property:
+    a payment_type funnel breakdown whose real rows were 100% "(not set)" read as
+    only 50% unset once its two RESERVED_TOTAL rows were counted, so the tracking
+    gap would have been reported as an ordinary breakdown. runReport has no such
+    rows and passes nothing here.
     """
     headers = result.get("dimension_headers")
     rows = result.get("rows")
     if not isinstance(headers, list) or not isinstance(rows, list) or not rows:
         return [], [], {}
+    excluded = set(exclude_indexes or ())
     full, partial, counts = [], [], {}
     for dim in headers:
-        seen = [row.get(dim) for row in rows
-                if isinstance(row, dict) and dim in row]
+        seen = [row.get(dim) for i, row in enumerate(rows)
+                if i not in excluded and isinstance(row, dict) and dim in row]
         if not seen:
             continue
         unset = [v for v in seen if v in UNSET_DIMENSION_VALUES]
@@ -1868,11 +2293,11 @@ def find_unset_dimensions(result):
     return full, partial, counts
 
 
-def add_unset_dimension_note(result):
+def add_unset_dimension_note(result, exclude_indexes=()):
     """Flags "(not set)" rows so they are not read as a category."""
     if not isinstance(result, dict):
         return result
-    full, partial, counts = find_unset_dimensions(result)
+    full, partial, counts = find_unset_dimensions(result, exclude_indexes)
     if not full and not partial:
         return result
     parts = []
@@ -2051,6 +2476,8 @@ _NOTE_PIPELINE = (
     ("unsettled", lambda r, spec, pid, cfg: add_unsettled_data_note(r, spec)),
     ("period_comparison", lambda r, spec, pid, cfg: add_period_comparison_notes(r, spec)),
     ("expression_ratio", lambda r, spec, pid, cfg: add_expression_ratio_note(r, spec)),
+    ("expression_revenue", lambda r, spec, pid, cfg: add_expression_revenue_note(r, spec)),
+    ("expression_sampling", lambda r, spec, pid, cfg: add_expression_sampling_note(r, spec)),
     # Funnel-only: retention limits funnels and explorations, not standard
     # reports. Reads the property's setting from config, which ga-auth stores at
     # selection time; the helper is a no-op on non-funnel responses.

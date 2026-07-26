@@ -15,7 +15,10 @@ Filtering, ordering, and response shaping live in the shared ga4_reporting modul
 from ga4_common import get_data_client
 from ga4_reporting import (
     DEFAULT_RANGE,
+    as_int,
     build_date_ranges,
+    as_positive_int,
+    require_name_string,
     require_string_list,
     build_filter_expression,
     build_order_bys,
@@ -49,8 +52,19 @@ def _metric(m):
         name = m.get("name")
         if not name:
             raise ValueError(f"metrics object requires name: {m!r}")
+        name = require_name_string(
+            name,
+            "metrics item's name",
+            '{"name": "eventCount"} — "name" is a plain name string, not an object.',
+        )
         if m.get("expression"):
-            return Metric(name=name, expression=m["expression"])
+            expression = require_name_string(
+                m["expression"],
+                "metrics item's expression",
+                '{"expression": "keyEvents/sessions"} — "expression" is a plain '
+                "string, not an object.",
+            )
+            return Metric(name=name, expression=expression)
         return Metric(name=name)
     raise ValueError(f"metrics item must be a string or object: {m!r}")
 
@@ -98,8 +112,8 @@ def build_request(property_id, spec):
         "dimensions": [Dimension(name=d) for d in dimensions],
         "metrics": [_metric(m) for m in require_string_list(spec.get("metrics"), "metrics", allow_objects=True)],
         "date_ranges": build_date_ranges(ranges),
-        "limit": spec.get("limit", 100),
-        "offset": spec.get("offset", 0),
+        "limit": as_positive_int(spec.get("limit", 100), "limit"),
+        "offset": as_int(spec.get("offset", 0), "offset"),
     }
     if spec.get("dimension_filter"):
         kwargs["dimension_filter"] = build_filter_expression(spec["dimension_filter"], "dimension")

@@ -21,7 +21,9 @@ ga4_reporting module.
 from ga4_common import get_data_client
 from ga4_reporting import (
     DEFAULT_RANGE,
+    as_int,
     build_date_ranges,
+    as_positive_int,
     require_string_list,
     build_filter_expression,
     build_order_bys,
@@ -101,8 +103,28 @@ DIMENSIONLESS_PIVOT_FIELDS = {"dateRange"}
 # Keys _pivot actually reads, for the per-entry unknown-key check.
 PIVOT_KEYS = {"field_names", "limit", "offset", "order_bys", "metric_aggregations"}
 
+# GA4 demands a limit on every pivot axis (an axis without one is a 400, not an
+# unbounded result). When the caller omits it, default it so the query runs instead
+# of erroring — see _pivot. For a SINGLE axis GA4 recommends 10000, but it also
+# caps the PRODUCT of all axis limits at 250000 ("The product of the limit
+# parameter cannot exceed 250000", measured live): two axes both defaulting to
+# 10000 give 100M and fail. So the per-axis default is scaled down with the axis
+# count (with headroom) to keep the product under the cap.
+DEFAULT_PIVOT_LIMIT = 10000
+PIVOT_LIMIT_PRODUCT_CAP = 250000
 
-def _pivot(p, all_dimensions):
+
+def _default_pivot_limit(n_axes):
+    """Per-axis default limit when the caller omits pivots[].limit. A single axis
+    gets GA4's recommended 10000; with several axes the default is scaled down so
+    the product of all defaults stays under PIVOT_LIMIT_PRODUCT_CAP (half of the
+    nth-root, as headroom)."""
+    if n_axes <= 1:
+        return DEFAULT_PIVOT_LIMIT
+    return max(1, int(PIVOT_LIMIT_PRODUCT_CAP ** (1.0 / n_axes)) // 2)
+
+
+def _pivot(p, all_dimensions, default_limit=DEFAULT_PIVOT_LIMIT):
     from google.analytics.data_v1beta.types import Pivot
 
     if not isinstance(p, dict):
@@ -112,11 +134,16 @@ def _pivot(p, all_dimensions):
     # API's default of 10 and the result looks like a normal (just differently
     # sized) answer.
     check_spec_keys(p, PIVOT_KEYS, script="pivots item")
-    field_names = p.get("field_names")
-    if not field_names:
+    if not p.get("field_names"):
         raise ValueError(f"pivot requires field_names: {p!r}")
-    if not isinstance(field_names, (list, tuple)):
-        raise ValueError(f"field_names must be a list: {field_names!r}")
+    # require_string_list rejects a non-list, a bare string (silently split
+    # character-by-character otherwise), and any non-string element — the
+    # last of those used to reach Pivot(field_names=...) unchecked and leak
+    # "TypeError: unhashable type: 'dict'" for a raw-API-shaped entry like
+    # {"field_names": [{"dimension_name": "country"}]} (caught in review,
+    # Jul 2026 — the same opaque-crash class require_name_string exists to
+    # stop elsewhere in this file, just missed here originally).
+    field_names = require_string_list(p["field_names"], "pivots item's field_names")
     missing = [
         f for f in field_names
         if f not in all_dimensions and f not in DIMENSIONLESS_PIVOT_FIELDS
@@ -128,9 +155,19 @@ def _pivot(p, all_dimensions):
         )
     kw = {"field_names": list(field_names)}
     if "limit" in p:
-        kw["limit"] = p["limit"]
+        kw["limit"] = as_positive_int(p["limit"], "pivots item's limit")
+    else:
+        # GA4 requires a limit on EVERY pivot axis — omitting it is not "no limit"
+        # but a hard 400 ("limit is required in PivotReportRequests", measured live
+        # on a dateRange axis left without one). A caller who leaves it off almost
+        # certainly wants the axis's values, not an error, so default it rather than
+        # failing (single axis: GA4's recommended 10000; several axes: scaled down so
+        # the product stays under GA4's 250000 cap — see _default_pivot_limit). If an
+        # axis has more values than its limit, pivot_axes[].truncated still fires, so
+        # "you only saw the top slice" is never hidden by the default.
+        kw["limit"] = default_limit
     if "offset" in p:
-        kw["offset"] = p["offset"]
+        kw["offset"] = as_int(p["offset"], "pivots item's offset")
     order_bys = build_order_bys(p.get("order_bys"))
     if order_bys:
         kw["order_bys"] = order_bys
@@ -187,13 +224,30 @@ def build_pivot_request(property_id, spec):
             "Remove 'dateRange' from dimensions and retry."
         )
     ranges = spec.get("date_ranges") or [DEFAULT_RANGE]
+    default_limit = _default_pivot_limit(len(pivots))
+    built_pivots = [_pivot(p, dimensions, default_limit) for p in pivots]
+    # GA4 caps the product of all axis limits at 250000. An omitted limit gets a
+    # per-axis-count default, but a large EXPLICIT limit on one axis can still push
+    # the product over — catch it locally with a clear, actionable message instead
+    # of GA4's bare 400 (measured live: an explicit 100000 plus a defaulted axis
+    # gave a 25M product and failed).
+    product = 1
+    for bp in built_pivots:
+        product *= bp.limit
+    if product > PIVOT_LIMIT_PRODUCT_CAP:
+        raise ValueError(
+            f"The product of the pivot limits ({product}) exceeds GA4's cap of "
+            f"{PIVOT_LIMIT_PRODUCT_CAP}. Reduce the per-axis limits in pivots[].limit "
+            "(an omitted limit is already defaulted for the axis count, but a large "
+            "explicit limit on one axis can still push the product over)."
+        )
     kwargs = {
         "property": f"properties/{property_id}",
         "dimensions": [Dimension(name=d) for d in dimensions],
         "metrics": [Metric(name=m)
                     for m in require_string_list(spec.get("metrics"), "metrics")],
         "date_ranges": build_date_ranges(ranges),
-        "pivots": [_pivot(p, dimensions) for p in pivots],
+        "pivots": built_pivots,
     }
     _check_filter_fields(spec)
     if spec.get("dimension_filter"):

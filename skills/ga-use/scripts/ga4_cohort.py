@@ -28,10 +28,13 @@ import re
 
 from ga4_common import get_data_client
 from ga4_reporting import (
+    as_int,
     build_filter_expression,
+    as_positive_int,
     require_string_list,
     build_order_bys,
     check_spec_keys,
+    require_name_string,
     run_cli,
     shape_report_response,
 )
@@ -128,6 +131,39 @@ def _check_accumulate(value, where):
         )
 
 
+# Offset 0 counts in the report's granularity: days for DAILY, weeks for
+# WEEKLY, months for MONTHLY. The rejection messages name the unit so a
+# DAILY/MONTHLY report doesn't tell the user their *week* is wrong.
+_GRANULARITY_UNIT = {"DAILY": "day", "WEEKLY": "week", "MONTHLY": "month"}
+
+
+def _check_offsets_window(start, end, where, granularity):
+    """Reject a cohort observation window that can't match any period.
+
+    Offset 0 is the acquisition period (day/week/month per the granularity), so
+    a negative offset points before the cohort existed — there is nothing to
+    observe there (measured live: start=-2 still returned rows labeled from
+    offset 0, silently shifted). An inverted window (start > end) matches no
+    period at all and GA4 answers it with zero rows and no error (measured
+    live), which a marketer then reads as "retention fell to nothing" — the
+    same silent-inversion trap as a start_date after an end_date, except GA4
+    does not even raise a 400 here. Catch both locally so the mistake is named
+    instead of reported as a finding. start == end is valid (one period).
+    """
+    unit = _GRANULARITY_UNIT.get(str(granularity).upper(), "period")
+    if start < 0 or end < 0:
+        raise ValueError(
+            f"{where} can't be negative (got start={start}, end={end}): {unit} 0 is "
+            f"the cohort's acquisition {unit}, so there is no earlier {unit} to observe."
+        )
+    if start > end:
+        raise ValueError(
+            f"{where} start must be <= end (got start={start}, end={end}): an inverted "
+            f"window matches no {unit}, and GA4 returns zero rows with no error — which "
+            "reads as 'no retention'. Swap the two values."
+        )
+
+
 def _cohort_spec_from_shorthand(spec):
     from google.analytics.data_v1beta.types import (
         Cohort,
@@ -150,13 +186,20 @@ def _cohort_spec_from_shorthand(spec):
         raise ValueError('offsets requires start and end: e.g. {"start":0,"end":4}.')
     cohort = Cohort(
         name=_check_cohort_name(spec.get("name") or DEFAULT_COHORT_NAME),
-        dimension=spec.get("dimension", DEFAULT_DIMENSION),
+        dimension=require_name_string(
+            spec.get("dimension", DEFAULT_DIMENSION),
+            "dimension",
+            '"dimension": "firstSessionDate" — a plain name string, not an object.',
+        ),
         date_range=_date_range(spec["date_range"], "date_range"),
     )
+    start_offset = as_int(offsets["start"], "offsets' start")
+    end_offset = as_int(offsets["end"], "offsets' end")
+    _check_offsets_window(start_offset, end_offset, "offsets", granularity)
     cohorts_range = CohortsRange(
         granularity=gran_enum,
-        start_offset=offsets["start"],
-        end_offset=offsets["end"],
+        start_offset=start_offset,
+        end_offset=end_offset,
     )
     _check_accumulate(spec.get("accumulate"), "accumulate")
     # Always False past _check_accumulate — stated plainly rather than read
@@ -211,13 +254,20 @@ def _cohort_spec_from_full(cs):
             raise ValueError(f"cohort requires date_range: {c!r}")
         built.append(Cohort(
             name=_check_cohort_name(c.get("name", "")),
-            dimension=c.get("dimension", DEFAULT_DIMENSION),
+            dimension=require_name_string(
+                c.get("dimension", DEFAULT_DIMENSION),
+                "cohort item's dimension",
+                '"dimension": "firstSessionDate" — a plain name string, not an object.',
+            ),
             date_range=_date_range(c["date_range"], "cohort.date_range"),
         ))
+    start_offset = as_int(cr["start_offset"], "cohorts_range's start_offset")
+    end_offset = as_int(cr["end_offset"], "cohorts_range's end_offset")
+    _check_offsets_window(start_offset, end_offset, "cohorts_range", granularity)
     cohorts_range = CohortsRange(
         granularity=gran_enum,
-        start_offset=cr["start_offset"],
-        end_offset=cr["end_offset"],
+        start_offset=start_offset,
+        end_offset=end_offset,
     )
     kwargs = {"cohorts": built, "cohorts_range": cohorts_range}
     settings = cs.get("cohort_report_settings")
@@ -298,8 +348,8 @@ def build_cohort_request(property_id, spec):
         "dimensions": [Dimension(name=d) for d in dimensions],
         "metrics": [Metric(name=m) for m in metrics],
         "cohort_spec": cohort_spec,
-        "limit": spec.get("limit", 250),
-        "offset": spec.get("offset", 0),
+        "limit": as_positive_int(spec.get("limit", 250), "limit"),
+        "offset": as_int(spec.get("offset", 0), "offset"),
     }
     if spec.get("dimension_filter"):
         kwargs["dimension_filter"] = build_filter_expression(spec["dimension_filter"], "dimension")

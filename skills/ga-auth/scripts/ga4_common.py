@@ -180,6 +180,45 @@ GENERIC_HINT = (
 )
 
 
+# GA4 returns HTTP 500 "Internal error encountered." for a malformed expression
+# metric formula — measured live: "totalRevenue / ", "/ sessions", and
+# "activeUsers +" all came back as a bare 500 that reads like a server fault, so
+# the marketer retries instead of fixing the formula. The 500 is not exclusively
+# an expression problem (it can be a genuine transient fault), so the hint names
+# the formula first — the actionable, request-side cause — then falls back to
+# "retry". The matcher uses the full observed phrase, not bare "internal error",
+# to avoid catching unrelated prose. Kept byte-for-byte in sync across all three
+# ga4_common.py copies; the expression note points at the ga-use skill, the only
+# one that builds expression metrics (same convention as REALTIME_INVALID_FIELD_HINT).
+INTERNAL_ERROR_HINT = (
+    "GA4 returned an internal server error (HTTP 500). In the ga-use skill this is "
+    "usually a malformed expression metric (metrics[].expression) — an incomplete "
+    "formula like 'totalRevenue / ' or 'activeUsers +' fails exactly this way, so "
+    "check that every operator has an operand on both sides. If the request has no "
+    "expression metric, treat it as a transient GA4 fault and retry in a moment."
+)
+
+
+# GA4 rejects some dimension/metric combinations with "The request's dimensions &
+# metrics are incompatible" even though every field is valid on its own — measured
+# live: an item-scope dimension (itemBrand) with pivot metric_aggregations, and
+# advertiserAdClicks with activeUsers. The message sometimes names the field to drop
+# ("Please remove advertiserAdClicks ...") and sometimes comes out blank
+# ("Please remove  ..."), and it used to fall through to the generic hint that points
+# at authentication — the wrong direction entirely. Kept in sync across all three
+# ga4_common.py copies.
+INCOMPATIBLE_HINT = (
+    "These dimensions and metrics can't be queried together — GA4 rejects the "
+    "combination even though each field is valid on its own. When the message names a "
+    "field ('Please remove X ...'), drop that field. When it doesn't, the usual "
+    "culprits are an item-scope dimension (itemBrand, itemName, itemCategory, ...) "
+    "paired with pivot metric_aggregations or certain metrics, an advertiser metric "
+    "with a non-ad dimension, or realtime's limited field set. Verify the combination "
+    "in the dimensions/metrics explorer (https://ga-dev-tools.web.app/ga4/"
+    "dimensions-metrics-explorer/) or split the analysis into two queries."
+)
+
+
 # google-api-core exceptions expose the gRPC status as the class name
 # (Unauthenticated, PermissionDenied, ResourceExhausted). Google can change the
 # message wording at any time — three matchers have already broken that way — but
@@ -268,6 +307,16 @@ def format_api_error(exc) -> dict:
         or ("did you mean" in low and "field" in low)
     ):
         hint = INVALID_FIELD_HINT
+    # Measured live: a malformed expression-metric formula ("totalRevenue / ",
+    # "activeUsers +") surfaces as a bare "500 Internal error encountered." that
+    # reads like a server fault. Name the formula cause before the retry fallback.
+    elif "internal error encountered" in low:
+        hint = INTERNAL_ERROR_HINT
+    # A valid-field-but-invalid-COMBINATION ("...dimensions & metrics are
+    # incompatible"). Distinct from INVALID_FIELD (a field that doesn't exist) and
+    # must not fall through to the generic auth-pointing hint.
+    elif "are incompatible" in low:
+        hint = INCOMPATIBLE_HINT
     else:
         # Only fall back to the exception type when the string matchers didn't
         # recognize it. Order matters: strings come first — a scope shortage

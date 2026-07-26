@@ -175,9 +175,28 @@ a derived metric like a ratio directly (more accurate than computing it by hand)
 {"metrics": ["sessions", "keyEvents", {"name": "keyEventsPerSession", "expression": "keyEvents/sessions"}]}
 ```
 
-- `name` (required): the name of this column in the response. `name` must not collide with an
-  existing GA4 metric name (causes a 400). `expression` (optional): the metric arithmetic expression.
+- `name` (required): the name of this column in the response. Reusing **another requested metric's**
+  name is a 400 ("Duplicate metrics" — e.g. a string `eventCount` alongside an expression named
+  `eventCount`). But naming an expression after a built-in metric you did **not** also request (e.g.
+  `{"name":"sessions","expression":"totalRevenue/eventCount"}`) does **not** error — it silently
+  replaces that column with the expression's value (measured live: the `sessions` column then held an
+  AOV-like number, not session counts). Use a distinct name like `aov` to avoid that confusion.
+  `expression` (optional): the metric arithmetic expression.
 - Supported only by `ga4_query.py` (runReport). Realtime, pivot, cohort, and funnel only accept string metrics.
+- **If the expression references a revenue metric (`totalRevenue`, `purchaseRevenue`, `itemRevenue`, …),
+  request that revenue metric in `metrics` as well.** Measured live: an expression like
+  `{"name":"aov","expression":"totalRevenue/eventCount"}` requested *alone* came back as `totalRevenue`
+  itself (mobile ≈ ₩4.09 billion — the raw numerator, sorted that way too), **not** the
+  tens-of-thousands-of-won ratio;
+  adding `totalRevenue` to `metrics` made the same expression compute correctly. Expressions over
+  non-revenue metrics (`eventCount/sessions`) compute fine on their own. When this trap is possible the
+  response carries `expression_revenue_operands` and a warning — a "ratio" that reads like a large total
+  is the giveaway; re-query with the revenue metric included.
+  **The auto-check only catches metrics ending in `Revenue`.** Other money metrics that don't —
+  `itemRefundAmount`, `advertiserAdCost`, `averageRevenuePerUser`, custom `customEvent:refundAmount` —
+  are not flagged, so request them alongside the expression too (the same raw-operand trap may apply).
+  A bare alias (`{"name":"tr","expression":"totalRevenue"}`, no operator) is a correct rename and is
+  never flagged.
 - To match the UI's "session conversion rate", it's better to use the built-in metric
   `sessionKeyEventRate` directly.
 
@@ -188,7 +207,8 @@ Leaf:
 {"field": "pagePath", "match_type": "CONTAINS", "value": "/blog"}
 {"field": "deviceCategory", "in_list": ["mobile", "tablet"]}
 ```
-`match_type`: EXACT (default), CONTAINS, BEGINS_WITH, ENDS_WITH, FULL_REGEXP, PARTIAL_REGEXP. `case_sensitive` (default false). `in_list` must be an array of values (a single string is not allowed).
+`match_type`: EXACT (default), CONTAINS, BEGINS_WITH, ENDS_WITH, FULL_REGEXP, PARTIAL_REGEXP. `case_sensitive` (default false). `in_list` must be an array of **scalar** values (strings or numbers; a single string is not allowed, and a nested list/dict is rejected).
+`value` takes a **single** value — passing an array there (an `in_list` mistaken for `value`) is rejected with a pointer to `in_list`, because it would otherwise stringify to `"['purchase', 'refund']"` and silently match nothing (a confident 0-row answer).
 
 Compound (recursive combination):
 ```json
@@ -203,6 +223,11 @@ Compound (recursive combination):
 {"metric": "totalUsers", "op": "between", "from": 100, "to": 1000}
 ```
 `op`: `>` `>=` `<` `<=` `=` `!=` `between` (from/to). Can be combined with and/or/not (same as dimension_filter).
+`value`/`from`/`to` must be **plain, finite JSON numbers** — a quoted `"100"`, a boolean, or `NaN`/`Infinity`
+is rejected (a quoted number or boolean would otherwise be silently converted: `float("100")` is `100.0`,
+`float(true)` is `1.0`; `NaN`/`Infinity` parse in Python but are not GA4 comparison values). For `between`,
+**`from` must be `<= to`**: an inverted range matches nothing and GA4 answers with zero rows and no error
+(measured live), which reads as "no events". `from == to` is a valid single-value match.
 
 ## order_bys (sorting / Top-N)
 ```json
@@ -210,6 +235,9 @@ Compound (recursive combination):
 [{"dimension": "date", "desc": false}]
 ```
 Ascending order if `desc` is omitted. Top-N = `order_bys` (desc) combined with `limit`.
+Each entry takes **exactly one** of `metric` or `dimension` — putting both in one entry is rejected
+(it used to silently sort by the metric and drop the dimension). For a metric sort with a dimension
+tiebreak, use two entries: `[{"metric": "totalRevenue", "desc": true}, {"dimension": "itemName"}]`.
 
 ## Example runs
 ```bash
@@ -231,7 +259,7 @@ echo '{"metrics":["eventCount"],"date_ranges":[{"start_date":"7daysAgo","end_dat
 ```json
 {
   "dimensions": ["country", "eventName"],
-  "metrics": ["activeUsers", "eventCount"],
+  "metrics": ["eventCount"],
   "minute_ranges": [{"start_minutes_ago": 29, "end_minutes_ago": 0, "name": "last30"}],
   "dimension_filter": { },
   "metric_filter": { },
@@ -240,11 +268,16 @@ echo '{"metrics":["eventCount"],"date_ranges":[{"start_date":"7daysAgo","end_dat
 }
 ```
 - `date_ranges`/`offset` don't exist for realtime. Instead, `minute_ranges` (optional, defaults to the last 30 minutes). Each entry has `start_minutes_ago`/`end_minutes_ago` (0-29 for standard properties, 0-59 for GA360) and an optional `name`.
+  These count **minutes ago**, so the window's start is the **larger** number (further in the past): **`start_minutes_ago` must be `>= end_minutes_ago`**. For "the last 5 minutes" use `{"start_minutes_ago": 5, "end_minutes_ago": 0}` — writing `{0, 5}` is inverted and is rejected (the opposite of an ordinary from/to range). `start == end` is a valid single-minute window.
 - Filter/order syntax is the same as runReport above.
 
 ### Valid realtime dimensions/metrics
 - Dimensions: `appVersion`, `audienceId`, `audienceName`, `city`, `cityId`, `country`, `countryId`, `deviceCategory`, `eventName`, `minutesAgo`, `platform`, `streamId`, `streamName`, `unifiedScreenName`
 - Metrics: `activeUsers`, `eventCount`, `keyEvents`, `screenPageViews`
+- `activeUsers` **cannot share a report with any of the other three** (measured live: each
+  pairing 400s, while eventCount/keyEvents/screenPageViews combine freely among themselves).
+  The script rejects the pairing — run activeUsers alone and the others together as two
+  queries, then report them side by side.
 - Event-scoped custom metrics are unsupported in realtime.
 
 ### Example run
@@ -280,7 +313,13 @@ Request spec:
 }
 ```
 - Each entry in `pivots` is one axis. The dimension(s) in `field_names` (required) must also be present in top-level `dimensions`.
-- Per-pivot optional fields: `limit` (defaults to the API default of 10), `offset`, `order_bys` (same syntax as runReport), `metric_aggregations`.
+  **GA4 requires a `limit` on every axis** — an axis without one is a 400 ("limit is required in PivotReportRequests",
+  measured live), not an unbounded result. A missing `limit` is defaulted: a **single** axis gets GA4's recommended
+  10000, but GA4 also caps the **product** of all axis limits at 250000 ("The product of the limit parameter cannot
+  exceed 250000", measured live), so with **several** axes the default is scaled down (~250 for two, ~31 for three) to
+  stay under the cap. Set `limit` explicitly to bound an axis (`5` for top-5). `pivot_axes[].truncated` reports an
+  axis that has more values than its limit.
+- Per-pivot optional fields: `limit` (defaulted when omitted, scaled to the axis count — see above), `offset`, `order_bys` (same syntax as runReport), `metric_aggregations`.
 - `metric_aggregations`: `TOTAL`, `MINIMUM`, `MAXIMUM`, `COUNT`. When requested, an `aggregates` row is added to the response (the axis dimension value there is a special value like `RESERVED_TOTAL`).
   Pivot keeps these in a **separate** `aggregates` key, so the main `rows` stay a clean breakdown.
   **The funnel does not** — see the warning under the funnel breakdown recipe below.
@@ -328,6 +367,10 @@ Request spec (shorthand form, single cohort):
 - `granularity` (required): `DAILY`, `WEEKLY`, or `MONTHLY`.
 - `date_range` (required): the acquisition period that defines the cohort (e.g. to group everyone who signed up across weeks 1-4 of June, specify the whole month of June).
 - `offsets` (required): the elapsed offsets to observe, e.g. `{"start": 0, "end": 4}` (0 = the point of acquisition).
+  Offsets count forward from week 0, so **neither can be negative**, and **`start` must be `<= end`**: an
+  inverted window (e.g. `{"start": 4, "end": 1}`) matches no week, and GA4 answers it with **zero rows and
+  no error** — measured live — which reads as "retention fell to nothing". Both are rejected locally with
+  the reason. `start == end` is a valid one-week window.
 - `dimension` (optional, default `firstSessionDate`): the dimension defining the cohort.
 - `accumulate` (optional, default false): see below.
 - `metrics` (optional, default `["cohortActiveUsers"]`): only `cohort`-prefixed metrics are allowed.
@@ -535,9 +578,21 @@ Three flags appear **only when true**, and each one changes whether the numbers 
 
 When any of these fire, the explanation is also prepended to `note`, sampling first.
 
-> Honesty about coverage: all three flags came back false on the property these skills were
-> measured against, so the flag paths are pinned by tests but **have not been exercised against a
-> live sampled or thresholded property**. The currency/timezone fields were measured directly.
+> ⚠️ **Sampling + expression + raw-metric trap**: if a **sampled** response also mixes a computed
+> expression (e.g. `totalRevenue/eventCount`) with the raw **event-scope revenue** metric it uses
+> (`totalRevenue`, `purchaseRevenue`), the raw column can come back **far smaller than its true total** —
+> measured live, ~13x smaller with the event count unchanged, deterministically; the identical query on a
+> non-sampled dimension was consistent. The response then carries `expression_sampling_overlap` and a
+> warning. Do **not** quote the raw revenue column from such a response — request it in a separate query
+> with no expression, or narrow the query so sampling does not trigger. Item-scope revenue (`itemRevenue`)
+> and count metrics (`eventCount`, `sessions`, `totalPurchasers`) do NOT drift this way (all measured
+> byte-identical), so they are not flagged.
+
+> Honesty about coverage: all three flags have now been exercised **live** — the expression-sampling
+> trap above on a sampled response, `(other)`-row data loss on a high-cardinality item breakdown, and
+> `subject_to_thresholding` on a sensitive user breakdown (city × `userAgeBracket` with `activeUsers`,
+> which correctly reported "totals are a lower bound"). The currency/timezone fields were measured
+> directly.
 
 ### A daily series with days missing from it (`missing_dates`)
 GA4 omits a row entirely when **every** requested metric is zero for it. In a revenue-by-date
@@ -623,6 +678,17 @@ ambiguous. If a marketer asks about those, check the taxonomy for the parameter 
 > a reader scanning only the top-level note (where every other warning lands) still sees it —
 > exclude those rows before ranking or totalling. (Pivot has the same reserved values but keeps
 > them in a separate `aggregates` key, so only the funnel needs this care.)
+
+> Warning: **a `funnel_breakdown` can come back entirely `(not set)`.** Measured live, a
+> `payment_type` breakdown on `add_payment_info` returned every real row as `(not set)` — the
+> event fires but the site never attaches the parameter, so the breakdown carries no information.
+> The affected sub-report carries `unset_dimensions.fully_unset`, and the **top-level `note`
+> names it as a tracking gap**. Report it as missing instrumentation, not as a conversion result.
+> The aggregate `RESERVED_TOTAL` rows above are excluded from this check (counting them would
+> dilute a 100%-unset dimension into "partly unset" — measured: the same `payment_type` breakdown
+> read as only 50% unset once its reserved rows were counted), so `fully_unset` reflects only the
+> real breakdown values. A breakdown that is only partly `(not set)` behaves like the runReport
+> case above — flagged in the sub-report, ranked with care.
 
 ### Cart-to-purchase funnel, filtered to one device (`ga4_funnel.py`)
 The natural-looking mistake is mixing a step's `field`/`event_name` mode with a top-level `and` —

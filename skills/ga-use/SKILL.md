@@ -127,6 +127,15 @@ The audience is **non-technical marketers**:
   out 13% above the true total). If the response carries `non_additive_metrics`/`note`, this applies.
   If you need a total, **query once more** with the same period but no `dimensions`.
   Count-type metrics like `eventCount` can be safely summed.
+- **A revenue-based expression metric can come back as the raw revenue, not the ratio.**
+  An expression like `totalRevenue/eventCount` (average order value) requested on its own
+  returns `totalRevenue` itself unless `totalRevenue` is also listed in `metrics` (measured
+  live — GA4 evaluates the expression only once the revenue metric is present). If the
+  response carries `expression_revenue_operands`, re-query with that revenue metric added;
+  a "ratio" that reads like a large total is this trap. Expressions over non-revenue
+  metrics (`eventCount/sessions`) are unaffected. The auto-check only catches metrics ending
+  in `Revenue` — other money metrics (`itemRefundAmount`, `advertiserAdCost`) aren't flagged,
+  so request them alongside the expression too.
 - **Always state the currency with revenue.** The response's `metadata.currency_code` is the
   property's reporting currency — **never assume it matches the country or the language you
   are speaking.** A live property on `Asia/Seoul` time reports in USD; reading those figures
@@ -137,6 +146,12 @@ The audience is **non-technical marketers**:
   `subject_to_thresholding: true` means GA4 withheld rows for privacy, so totals are a lower
   bound. `data_loss_from_other_row: true` means values were collapsed into `(other)` and the
   breakdown is missing an unknown tail.
+- **A sampled expression can corrupt its raw operand.** If a sampled response carries
+  `expression_sampling_overlap`, an **event-scope** revenue metric (`totalRevenue`,
+  `purchaseRevenue`) requested both raw and inside an expression (e.g. `totalRevenue/eventCount`)
+  came back far smaller than its true total (measured ~13x off). Don't quote that raw column from
+  this response — re-query it without the expression, or narrow the query so sampling doesn't
+  trigger. (Item-scope `itemRevenue` and count metrics don't drift and aren't flagged.)
 - **A daily series can be missing days.** GA4 drops a row when every requested metric is
   zero for it, so a zero-sales day vanishes from a revenue-by-date query. If the response
   carries `missing_dates`, those days are **real zeros**, not missing data — include them
@@ -197,6 +212,10 @@ echo '<request JSON>' | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_rea
 - Realtime has a **limited set of valid dimensions/metrics** (country, deviceCategory,
   eventName, minutesAgo, etc. / activeUsers, eventCount, keyEvents, screenPageViews). Most
   standard report dimensions/metrics aren't available in realtime.
+- Of those metrics, **`activeUsers` combines with none of the others** (eventCount,
+  keyEvents, screenPageViews all fail paired with it, while they combine freely among
+  themselves). The script rejects the pairing locally — split it into two realtime
+  queries and report the numbers side by side.
 - Filter/order syntax is the same as `ga4_query.py` (`references/analysis-guide.md`), but
   **`date_ranges`/`offset` don't exist** — passing them is blocked as an error (use
   `ga4_query.py` for past periods).
@@ -209,6 +228,11 @@ echo '<request JSON>' | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_piv
 ```
 - Each item in the `pivots` array is one axis (`field_names`, `limit`, `order_bys`,
   `metric_aggregations`). Axis dimensions must also be listed in the top-level `dimensions`.
+  **GA4 requires a `limit` on every axis** — omitting it is a 400, not an unbounded result —
+  so a missing `limit` is defaulted (single axis: GA4's recommended 10000; several axes:
+  scaled down so the product of all limits stays under GA4's 250000 cap); set it explicitly to
+  bound an axis (e.g. `5` for top-5). If an axis has more values than its limit,
+  `pivot_axes[].truncated` says so.
 - Requesting `metric_aggregations` (`TOTAL`, `MINIMUM`, `MAXIMUM`, `COUNT`) adds `aggregates`
   rows (totals, etc.) to the response — but only when `pivots` has 2 or more entries. Confirmed
   in practice: with a single pivot, GA4 silently returns no `aggregates` at all (no error). Add a
@@ -243,8 +267,11 @@ Shorthand (single-cohort) example:
 }
 ```
 - `granularity` (DAILY/WEEKLY/MONTHLY), `date_range` (the cohort acquisition period), and
-  `offsets` (the elapsed window to observe, `{start,end}`) are required. `dimension`
-  (default `firstSessionDate`) is optional. **`accumulate` must stay false** — `true` requires
+  `offsets` (the elapsed window to observe, `{start,end}`) are required. **Offsets count from
+  the acquisition week (week 0), so they can't be negative, and `start` must be `<= end`** —
+  an inverted window matches no week and GA4 answers it with zero rows and no error, which
+  reads as "no retention"; both are now caught locally. `dimension` (default
+  `firstSessionDate`) is optional. **`accumulate` must stay false** — `true` requires
   `runPivotReport`, which this script never uses, so GA4 always rejected it; it is now caught
   locally. Add up `cohortActiveUsers` across offsets yourself for a cumulative total.
 - To compare multiple cohorts at once, use full control and specify `cohort_spec`
@@ -278,9 +305,15 @@ Shorthand example:
 - `steps` (at least 2) each define exactly one of `event_name` / `field` (+`value`|`in_list`)
   / `filter_expression` (full control).
 - `funnel_breakdown` (optional) splits step drop-off by a specific dimension (device,
-  channel, etc.). `funnel_visualization_type` (default `STANDARD_FUNNEL`; use
-  `TRENDED_FUNNEL` for a time-series trend) determines which sub-report the response
-  fills in — see `references/analysis-guide.md` for details.
+  channel, etc.). **A breakdown can come back entirely `(not set)`** — the event fires
+  but the site never attaches that parameter. If a sub-report carries
+  `unset_dimensions.fully_unset` (or the top-level `note` names a tracking gap), that
+  breakdown carries no information: report it as missing instrumentation, **not** as a
+  conversion result. (The aggregate `RESERVED_TOTAL` rows mixed into a breakdown are
+  excluded from this check; they are listed under `reserved_total_row_indexes`.)
+  `funnel_visualization_type` (default `STANDARD_FUNNEL`; use `TRENDED_FUNNEL` for a
+  time-series trend) determines which sub-report the response fills in — see
+  `references/analysis-guide.md` for details.
 
 ## File Locations
 - `config.json` (`property_id`) and `token.json` are created and owned by the **ga-auth skill**.
