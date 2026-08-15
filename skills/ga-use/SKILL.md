@@ -79,6 +79,32 @@ Check `.ga4/` to decide where to enter:
   - **If it doesn't**, you can find entries starting with `customEvent:`, `customUser:`,
     or `customItem:` in the `ga4_metadata.py get-metadata` result and use them the same way.
 
+## Platform Context
+
+The status check reports `platforms` — which platforms this property collects
+from, in GA4's own spelling (`web`, `iOS`, `Android`, or `unknown`). It changes
+which events and dimensions can exist at all, so read it before concluding
+anything is missing.
+
+- **`null` means it was never looked up. Do not assume a platform.** Guessing
+  one is the exact failure this field exists to prevent. Re-run
+  `.ga4/venv/bin/python {SKILLS_DIR}/ga-auth/scripts/ga4_admin.py get-property <PROPERTY_ID>`
+  and save it through the ga-auth skill's **Step 4's items 4 and 5**: the save
+  rebuilds `config.json` from scratch, so currency, timezone and retention must
+  be passed again in that same command or they drop to `null` — which costs
+  ga-use the currency it reports revenue in (realtime responses carry no
+  metadata at all) and the retention value behind its empty-funnel check.
+- **`[]` means the property has no data streams** — it is collecting nothing.
+- **An `unknown` entry means a stream could not be classified**, so the list is
+  not a complete answer. Do not read a missing `web` as "app-only" while
+  `unknown` is present: say the property could not be classified rather than
+  applying a web-only or app-only judgement to it.
+- **If `platforms_age_days` is over 180**, the list may predate a platform the
+  team has since added. Re-check before relying on it.
+- `platforms` is which streams are **configured**; the `platform` dimension is
+  which traffic **actually arrived**. A configured stream can still have zero
+  data, so do not state one as if it were the other.
+
 ## Analysis Flow
 1. Confirm what analysis is needed (metrics, period, breakdown dimensions, filters).
 2. **If it's a compound question** (matching one of the question types in the recipes —
@@ -162,6 +188,37 @@ The audience is **non-technical marketers**:
   by revenue" ranks `(not set)` first, meaning "no coupon was used". When a dimension is
   listed under `fully_unset`, no row has a value at all: the event fires but the site never
   attaches that parameter, so report a tracking gap rather than a breakdown.
+
+  **Before calling `fully_unset` a tracking gap, check the platform.** A dimension
+  that does not apply to this property's streams comes back entirely `(not set)`
+  even when the implementation is perfect.
+
+  There are three families here, not two. `pagePath`, `pageTitle` and
+  `landingPagePlusQueryString` are **web-stream** dimensions; `appVersion` is
+  **app-stream**; and the `unified*` family — `unifiedScreenName` (its UI name is
+  "Page title and screen name"), `unifiedScreenClass`, `unifiedPagePathScreen` —
+  is **cross-platform**, carrying the page title/path on web streams and the
+  screen name/class on app streams. `screenPageViews` is the metric that counts
+  both. **There is no `screenName` dimension**: requesting one fails outright with
+  `400 ... Field screenName is not a valid dimension`.
+
+  - **App-only**: the page family is `(not set)` on every row — that is the wrong
+    family, not a tracking gap. Use the `unified*` family instead. If
+    `unifiedScreenName` is fully unset too, the app is not sending a screen-name
+    parameter, and `unifiedScreenClass` still carries the auto-collected class
+    name (measured on a live app-only property: `unifiedScreenName` entirely
+    `(not set)` while `unifiedScreenClass` returned real screens). In a funnel,
+    the first step is `screen_view`, not `page_view`.
+  - **Web-only**: the `unified*` family is **populated** here — those rows are
+    genuine page titles and paths, so never discard them as an app artifact or
+    steer around the family. What is genuinely absent is app-scoped: `appVersion`
+    and the app screen parameters have no stream to come from.
+  - **Mixed**: `pagePath` is `(not set)` for the app half and `appVersion` is
+    `(not set)` for the web half, and **both are correct** — report neither as a
+    gap. Use the `unified*` family when you want one cross-platform view, and
+    break down by the `platform` dimension (or filter to one) when you need the
+    halves apart, saying which platform the figure covers.
+
 - **A zero can mean "never tracked".** If the response carries `uninstrumented_metrics`,
   the metric reads 0 because the event behind it has never been recorded on this property —
   not because nothing happened. Report it as a tracking gap ("the site never sends the

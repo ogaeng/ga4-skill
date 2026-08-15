@@ -187,18 +187,75 @@ RECOMMENDED_EVENTS = {
 }
 
 
+# up_ga4_name is deliberately given few aliases. The sheet that motivated it
+# had a BLANK header on that column, so no alias could have found it — the
+# reliable path is --map with a column letter. These are the header texts seen
+# in the wild; none of them overlaps up_name's list, because detect_mapping
+# takes the first field whose alias matches and an overlap would make the two
+# columns fight for the same row.
 USER_PROP_FIELD_ALIASES = {
     "up_name": ["사용자속성명", "속성명", "사용자속성",
                 "userproperty", "userpropertyname", "name"],
+    "up_ga4_name": ["ga4속성명", "속성api명", "apiname", "userpropertyapiname"],
     "up_type": ["타입", "type"],
     "up_description": ["설명", "description"],
     "up_example": ["값예시", "예시", "example", "examplevalue"],
 }
 
 
+# GA4 identifier rules: a name starts with a letter and then holds only
+# letters, digits and underscores. That makes this a rule rather than a guess —
+# a Korean label or anything with a space cannot be a GA4 name, so warning on
+# one is never a false positive.
+# support.google.com/analytics/answer/13316687 (checked 2026-08-15)
+GA4_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+
+
+def is_valid_ga4_name(name) -> bool:
+    """Whether this string could be a GA4 event/parameter/user-property name."""
+    if not name:
+        return False
+    return bool(GA4_NAME_RE.match(str(name).strip()))
+
+
 def normalize(s) -> str:
     """Lowercase, then strip whitespace/underscores/hyphens/dots. The baseline used for alias comparison."""
     return re.sub(r"[\s_\-.]+", "", str(s).strip().lower())
+
+
+COLUMN_LETTER_RE = re.compile(r"^[A-Za-z]+$")
+
+
+def column_letter_to_index(letter):
+    """Spreadsheet column letter -> 0-based index. 'A'->0, 'B'->1, 'AA'->26.
+
+    None when the value is not a column letter, which is how the caller decides
+    whether a --map key is addressing a column or naming a header.
+
+    Only letters are accepted; a numeric index is deliberately not supported,
+    because 0-based and 1-based are both defensible and a reader cannot tell
+    which was meant. The spreadsheet UI shows letters, so one notation is
+    enough.
+    """
+    if letter is None:
+        return None
+    s = str(letter).strip().upper()
+    if not s or not COLUMN_LETTER_RE.match(s):
+        return None
+    idx = 0
+    for ch in s:
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return idx - 1
+
+
+def index_to_column_letter(idx) -> str:
+    """0-based index -> spreadsheet column letter. Inverse of the above."""
+    n = int(idx) + 1
+    out = ""
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        out = chr(ord("A") + rem) + out
+    return out
 
 
 def detect_mapping(header_row, aliases):
@@ -307,5 +364,11 @@ def parse_map_arg(arg: str) -> dict:
         if not pair or "=" not in pair:
             continue
         header, field = pair.split("=", 1)
-        out[normalize(header)] = field.strip()
+        key = normalize(header)
+        # An empty key addresses nothing, and letting it through poisons
+        # find_header_row: it joins the known-alias set, every blank cell then
+        # scores, and a blank spacer row wins the header search.
+        if not key:
+            continue
+        out[key] = field.strip()
     return out

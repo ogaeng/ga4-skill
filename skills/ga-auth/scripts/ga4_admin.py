@@ -49,9 +49,63 @@ RETENTION_MONTHS = {
     "FIFTY_MONTHS": 50,          # 360 only
 }
 
+# GA4's own vocabulary for these platforms is inconsistent, and that decides the
+# mapping. Measured 2026-08-14 by querying the `platform` dimension: an app
+# property returns `iOS` and `Android`, a web property returns `web` —
+# capitalised for the apps, lowercase for the web. Storing a tidied-up lowercase
+# form would break the one thing the value is for: dropped into a filter, `ios`
+# matches nothing and GA4 reports no error, just zero rows.
+STREAM_TYPE_PLATFORMS = {
+    "WEB_DATA_STREAM": "web",
+    "IOS_APP_DATA_STREAM": "iOS",
+    "ANDROID_APP_DATA_STREAM": "Android",
+}
+UNKNOWN_PLATFORM = "unknown"
+
+# Fixed order rather than sorted(): ASCII puts these in the order Android, iOS,
+# web, which reads oddly for a list a human scans. Fixed order also keeps the
+# output deterministic regardless of how the API returns the streams.
+PLATFORM_ORDER = ("web", "iOS", "Android", UNKNOWN_PLATFORM)
+
+
+def _stream_platform(stream) -> str:
+    """The stored platform name for one data stream.
+
+    An unrecognised type becomes "unknown" rather than being dropped. Dropping
+    it would make a property whose only stream failed to classify look like it
+    has no streams at all — and a confident "web only" is worse than no answer,
+    which is the whole failure mode this feature exists to remove.
+    """
+    kind = getattr(stream, "type_", None)
+    name = getattr(kind, "name", None) or str(kind or "")
+    return STREAM_TYPE_PLATFORMS.get(name, UNKNOWN_PLATFORM)
+
+
+def list_data_streams(property_id, client=None):
+    """The property's data streams as {"type", "display_name"} dicts.
+
+    Kept as its own function so get_property can catch its failure without the
+    try/except swallowing anything else.
+    """
+    from google.analytics.admin_v1beta.types import ListDataStreamsRequest
+
+    client = client or get_admin_client()
+    return [
+        {"type": _stream_platform(s), "display_name": s.display_name}
+        for s in client.list_data_streams(
+            ListDataStreamsRequest(parent=f"properties/{property_id}")
+        )
+    ]
+
+
+def _ordered_platforms(streams):
+    seen = {s["type"] for s in streams}
+    return [p for p in PLATFORM_ORDER if p in seen]
+
 
 def get_property(property_id, client=None):
-    """Full property record: currency, timezone, name, account, data retention.
+    """Full property record: currency, timezone, name, account, data retention,
+    data streams.
 
     Retention is fetched because it silently changes what a **funnel** can
     answer. Google states the setting "does not affect standard aggregated
@@ -87,6 +141,18 @@ def get_property(property_id, client=None):
         out["event_data_retention_months"] = RETENTION_MONTHS.get(name)
     except Exception:  # noqa: BLE001 - optional enrichment, never fatal
         pass
+    # A third optional call, same contract as retention above. The platform is
+    # context, not arithmetic: it does not change what a number means, it
+    # changes which events and dimensions can exist at all. So losing it must
+    # not fail the property selection — the keys are simply absent, which reads
+    # as "not known". An empty list is the different, confirmed answer: this
+    # property has no data streams.
+    try:
+        streams = list_data_streams(property_id, client=client)
+        out["data_streams"] = streams
+        out["platforms"] = _ordered_platforms(streams)
+    except Exception:  # noqa: BLE001 - optional enrichment, never fatal
+        pass
     return out
 
 
@@ -94,7 +160,11 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="GA4 Admin API")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("list-properties", help="List accessible properties")
-    gp = sub.add_parser("get-property", help="Currency, timezone and name for one property")
+    gp = sub.add_parser(
+        "get-property",
+        help="Name, currency, timezone, data retention and data streams "
+             "(platforms) for one property",
+    )
     gp.add_argument("property_id")
     args = ap.parse_args(argv)
 

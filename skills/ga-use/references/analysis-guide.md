@@ -625,6 +625,36 @@ The response carries `unset_dimensions` with two lists:
   `uninstrumented_metrics` below, and it is how the parameter case gets caught: the event
   inventory cannot see inside events, but an all-unset response gives it away.
 
+  **Before calling `fully_unset` a tracking gap, check the platform.** A dimension
+  that does not apply to this property's streams comes back entirely `(not set)`
+  even when the implementation is perfect.
+
+  There are three families here, not two. `pagePath`, `pageTitle` and
+  `landingPagePlusQueryString` are **web-stream** dimensions; `appVersion` is
+  **app-stream**; and the `unified*` family — `unifiedScreenName` (its UI name is
+  "Page title and screen name"), `unifiedScreenClass`, `unifiedPagePathScreen` —
+  is **cross-platform**, carrying the page title/path on web streams and the
+  screen name/class on app streams. `screenPageViews` is the metric that counts
+  both. **There is no `screenName` dimension**: requesting one fails outright with
+  `400 ... Field screenName is not a valid dimension`.
+
+  - **App-only**: the page family is `(not set)` on every row — that is the wrong
+    family, not a tracking gap. Use the `unified*` family instead. If
+    `unifiedScreenName` is fully unset too, the app is not sending a screen-name
+    parameter, and `unifiedScreenClass` still carries the auto-collected class
+    name (measured on a live app-only property: `unifiedScreenName` entirely
+    `(not set)` while `unifiedScreenClass` returned real screens). In a funnel,
+    the first step is `screen_view`, not `page_view`.
+  - **Web-only**: the `unified*` family is **populated** here — those rows are
+    genuine page titles and paths, so never discard them as an app artifact or
+    steer around the family. What is genuinely absent is app-scoped: `appVersion`
+    and the app screen parameters have no stream to come from.
+  - **Mixed**: `pagePath` is `(not set)` for the app half and `appVersion` is
+    `(not set)` for the web half, and **both are correct** — report neither as a
+    gap. Use the `unified*` family when you want one cross-platform view, and
+    break down by the `platform` dimension (or filter to one) when you need the
+    halves apart, saying which platform the figure covers.
+
 `row_counts` gives `{unset, total}` per dimension so you can judge whether to look. Both of these
 were measured on the same property: `orderCoupon` had **2 unset rows out of 53** and those two held
 most of the revenue, while `pagePathPlusQueryString` had **1 unset row out of tens of thousands**

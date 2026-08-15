@@ -10,6 +10,7 @@ process itself uses only the standard library.
 import json
 import subprocess
 import sys
+from datetime import datetime, timezone
 
 from ga4_common import (
     ga4_dir,
@@ -175,6 +176,34 @@ def dependency_status(venv_python) -> dict:
 # --- >8 --- dependency readiness check (replicated block ends) -----------------------------
 
 
+def _platforms_age_days(checked_at):
+    """Days since the platform list was last confirmed, or None if unknowable.
+
+    A missing stamp and an unparseable one both give None: to a reader they mean
+    the same thing — the age is not known, so the list should not be trusted
+    without re-checking. A naive timestamp is read as UTC. ga4_auth.py writes an
+    offset-aware stamp, so that branch is defensive: it exists for a config that
+    was hand-edited or written by an older version. Do not drop it as dead code
+    — subtracting a naive datetime from an aware one raises TypeError, and only
+    ValueError is caught here, so one stale field would fail the whole
+    diagnosis.
+
+    Reported as a number rather than a verdict on purpose. The staleness
+    threshold lives in the SKILL.md prose instead of a constant here, so it can
+    be tuned without editing this function in two scripts that must stay in
+    step.
+    """
+    if not checked_at:
+        return None
+    try:
+        stamp = datetime.fromisoformat(str(checked_at))
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - stamp).days
+
+
 # A property ID is digits only. `bool(cfg.get("property_id"))` only caught
 # null/empty, so a non-empty but invalid value (a G- measurement ID, a
 # half-edited string) reported property_configured=True — the router then sent
@@ -214,6 +243,12 @@ def build_status() -> dict:
         "token_present": has_stored_token(),
         "property_configured": _property_configured(cfg.get("property_id")),
         "property_id": cfg.get("property_id"),
+        # Which platforms the property collects from. Context, not arithmetic:
+        # it changes which events and dimensions can exist at all, so an
+        # app-only property's missing page_view is not a tracking gap.
+        "platforms": cfg.get("platforms"),
+        "platforms_checked_at": cfg.get("platforms_checked_at"),
+        "platforms_age_days": _platforms_age_days(cfg.get("platforms_checked_at")),
         "venv_present": venv_python.exists(),
     }
     status.update(dependency_status(venv_python))

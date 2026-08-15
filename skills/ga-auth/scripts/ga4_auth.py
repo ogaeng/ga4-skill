@@ -160,9 +160,53 @@ def parse_retention_months(raw):
         )
 
 
+# The literal that records "the lookup succeeded and there are no data streams".
+# It has to be a word rather than an empty string: an empty --platforms is the
+# natural slip when get-property reported nothing, and that must read as "not
+# known", never as the confirmed answer "this property has no streams".
+NO_PLATFORMS = "none"
+
+
+# GA4's own spelling, keyed by its lowercase form. The vocabulary is not
+# internally consistent — `web` is lowercase while `iOS` and `Android` start
+# with a capital — and this flag is retyped from get-property's output by hand,
+# which is exactly where that inconsistency gets flattened. Nothing downstream
+# rejects the flattened form: `ios` builds a `platform` filter that matches
+# nothing and reports no error, and `Web` makes the "platforms is exactly
+# ["web"]" test in the SKILL.md prose false, so a web property gets told its
+# page_view will never arrive. Same argument as the empty-string case in
+# save_property below — normalising here means the promise holds regardless of
+# how the caller behaves.
+CANONICAL_PLATFORMS = {
+    "web": "web",
+    "ios": "iOS",
+    "android": "Android",
+    "unknown": "unknown",
+}
+
+
+def parse_platforms(raw):
+    """The platform list to store, or None when it was not supplied.
+
+    Returns [] only for the explicit NO_PLATFORMS literal. Anything blank —
+    including a lone comma — is None, i.e. "not known", matching how
+    currency_code and time_zone behave when the lookup did not report them.
+
+    Known values are mapped onto GA4's own casing; anything else passes through
+    unchanged. Rejecting an unrecognised value would be worse than storing it:
+    GA4 can add a stream type, and this script is stdlib-only and cannot check.
+    """
+    if raw is None or not str(raw).strip():
+        return None
+    if str(raw).strip().lower() == NO_PLATFORMS:
+        return []
+    parts = [p.strip() for p in str(raw).split(",") if p.strip()]
+    return [CANONICAL_PLATFORMS.get(p.lower(), p) for p in parts] or None
+
+
 def save_property(property_id, name=None, account=None,
                   currency_code=None, time_zone=None,
-                  event_data_retention_months=None) -> dict:
+                  event_data_retention_months=None, platforms=None) -> dict:
     """Persists the property selection, including its currency and timezone.
 
     currency_code and time_zone come from ga4_admin.py get-property (this script
@@ -176,7 +220,16 @@ def save_property(property_id, name=None, account=None,
     Written as None when not supplied rather than omitted, so a config saved by
     an older version and one saved without the lookup look the same to readers:
     absent means "not known", never "no currency".
+
+    platforms is which platforms the property collects from — web, iOS, Android,
+    in GA4's own spelling. It is context rather than arithmetic: it does not
+    change what a number means, it changes which events and dimensions can exist
+    at all. An app-only property never sends page_view, so a taxonomy defining
+    it is not a missing implementation and no lookback window will find it.
+    None means "not known" and [] means "confirmed no streams"; the timestamp
+    travels with the list so a reader can tell how old the answer is.
     """
+    now = datetime.now(timezone.utc).isoformat()
     cfg = {
         "property_id": normalize_property_id(property_id),
         "property_name": name,
@@ -194,7 +247,12 @@ def save_property(property_id, name=None, account=None,
         # hurts: beyond retention runFunnelReport returns zero rows with no
         # error, while runReport over the same period answers normally.
         "event_data_retention_months": event_data_retention_months,
-        "saved_at": datetime.now(timezone.utc).isoformat(),
+        "platforms": platforms,
+        # Only stamped when there is something to stamp. A null list carrying a
+        # timestamp would claim the absence was confirmed at that moment, which
+        # is the opposite of what None means here.
+        "platforms_checked_at": None if platforms is None else now,
+        "saved_at": now,
     }
     save_config(cfg)
     return cfg
@@ -219,12 +277,17 @@ def main(argv=None):
     # passing an empty string. Parsed below into the usual {"ok": false, hint}.
     sp.add_argument("--retention-months", dest="retention_months",
                     help="Event data retention in months (2/14/26/38/50)")
+    sp.add_argument("--platforms",
+                    help='Platforms from get-property, comma separated '
+                         f'(e.g. "iOS,Android"). Pass "{NO_PLATFORMS}" if it '
+                         'reported no data streams.')
     args = ap.parse_args(argv)
     if args.cmd == "save-property":
         try:
             cfg = save_property(args.property_id, args.name, args.account,
                                 args.currency, args.time_zone,
-                                parse_retention_months(args.retention_months))
+                                parse_retention_months(args.retention_months),
+                                parse_platforms(args.platforms))
         except ValueError as e:
             # Always a single clean JSON blob for the marketer — never show a
             # stack trace. hint must never be an empty string. An empty hint

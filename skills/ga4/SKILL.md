@@ -54,6 +54,7 @@ Run it with the system `python3` (stdlib only — it must work even without a ve
 | `property_configured` / `property_id` | GA4 property selection complete |
 | `taxonomy_present` | `.ga4/taxonomy.md` exists — the file's presence only, not whether it has anything in it |
 | `taxonomy_event_count` | how many events that taxonomy actually holds. **`0` means the file exists but is empty**, which happens when an unfilled template was parsed — treat that as "no taxonomy yet" and route to ga-taxonomy, not to analysis. `null` means the count couldn't be read (missing/unreadable taxonomy.json), so don't conclude anything from it |
+| `platforms` / `platforms_checked_at` / `platforms_age_days` | which platforms this property collects from (`web`/`iOS`/`Android`/`unknown`), when that was last checked, and how many days old the check is. See **Platform Context** below — `null` is not "no platforms," it's "never looked up" |
 | `venv_present` | `.ga4/venv` is ready (needed for API calls) |
 | `deps_ready` | all libraries used by the three skills are installed. `false` means not installed (**including when the venv itself doesn't exist**); `null` means **the check failed** (installed status unknown — don't assume they're missing) |
 | `missing_packages` | (only when present) `{"skill-name": ["module-name", ...]}` — only what's missing |
@@ -64,6 +65,32 @@ Run it with the system `python3` (stdlib only — it must work even without a ve
 If the output is `"ok": false`, follow the accompanying `hint` and explain it in the user's language to guide the user's next action.
 
 **Connection check**: "connected" requires both `token_present` and `property_configured` to be true. If not connected, respond to any request with one line — "GA4 needs to be connected first (1-minute check → log in → select a property)" — and delegate to ga-auth. However, if login hasn't happened yet (`token_present=false` — the Step 5 condition), show **the Step 5 journey overview first**, before delegating.
+
+## Platform Context
+
+The status check reports `platforms` — which platforms this property collects
+from, in GA4's own spelling (`web`, `iOS`, `Android`, or `unknown`). It changes
+which events and dimensions can exist at all, so read it before concluding
+anything is missing.
+
+- **`null` means it was never looked up. Do not assume a platform.** Guessing
+  one is the exact failure this field exists to prevent. Re-run
+  `.ga4/venv/bin/python {SKILLS_DIR}/ga-auth/scripts/ga4_admin.py get-property <PROPERTY_ID>`
+  and save it through the ga-auth skill's **Step 4's items 4 and 5**: the save
+  rebuilds `config.json` from scratch, so currency, timezone and retention must
+  be passed again in that same command or they drop to `null` — which costs
+  ga-use the currency it reports revenue in (realtime responses carry no
+  metadata at all) and the retention value behind its empty-funnel check.
+- **`[]` means the property has no data streams** — it is collecting nothing.
+- **An `unknown` entry means a stream could not be classified**, so the list is
+  not a complete answer. Do not read a missing `web` as "app-only" while
+  `unknown` is present: say the property could not be classified rather than
+  applying a web-only or app-only judgement to it.
+- **If `platforms_age_days` is over 180**, the list may predate a platform the
+  team has since added. Re-check before relying on it.
+- `platforms` is which streams are **configured**; the `platform` dimension is
+  which traffic **actually arrived**. A configured stream can still have zero
+  data, so do not state one as if it were the other.
 
 ## Step 2: Intent Classification
 Classify the request using the table below and delegate. **A clear single-purpose request belongs
@@ -82,6 +109,10 @@ to that skill from the start**, so even if this skill caught it, hand off to tha
 **How to delegate**: find the matching name (`ga-auth`/`ga-taxonomy`/`ga-use`; may appear as
 `<plugin>:ga-auth` for a plugin distribution) in the list of available skills and invoke it with
 the Skill tool.
+
+When handing off to ga-taxonomy or ga-use, state the property's platforms in the
+handoff. Both skills reason differently for a web-only, an app-only, and a mixed
+property, and the diagnosis already has the answer.
 
 ## Step 3: Vague Request → State-Based Suggestions
 Based on the diagnosis, propose **2-3 next-step options** and delegate to the matching skill once

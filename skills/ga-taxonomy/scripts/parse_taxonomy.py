@@ -27,7 +27,10 @@ from taxonomy_schema import (
     USER_PROP_FIELD_ALIASES,
     apply_event_context_rules,
     apply_user_prop_context_rules,
+    column_letter_to_index,
     detect_mapping,
+    index_to_column_letter,
+    is_valid_ga4_name,
     normalize,
     parse_map_arg,
 )
@@ -113,6 +116,68 @@ def looks_like_param_column(header) -> bool:
     return True
 
 
+def _header_claimed_columns(header):
+    """{column index: field} for every column whose own header text names a field.
+
+    Both alias dictionaries are consulted, not just the one being applied. A
+    --map letter is a statement about a position, and on a mixed sheet the
+    position it names may already be spoken for by the *other* dictionary:
+    measured on a tab holding events and user properties together,
+    `--map "B=up_ga4_name"` aimed at a blank header elsewhere took the
+    `GA4 이벤트명` column here, and every event row was collected as a user
+    property named `login`/`purchase` — valid GA4 identifiers, so not even the
+    invalid-name warning could see it.
+
+    Only headers that *resolve* count, which is what keeps the fallback usable:
+    a blank header, an unrecognized header, and the second of two identical
+    headers all resolve to nothing, so a letter still reaches them.
+    """
+    claimed = {}
+    for aliases, rules in ((EVENT_FIELD_ALIASES, apply_event_context_rules),
+                           (USER_PROP_FIELD_ALIASES, apply_user_prop_context_rules)):
+        mapping, unmapped = detect_mapping(header, aliases)
+        mapping, _unmapped = rules(header, mapping, unmapped)
+        for field, idx in mapping.items():
+            claimed.setdefault(idx, field)
+    return claimed
+
+
+# Every value `map_resolution` can carry, in one place, because the SKILL.md
+# procedure is written against these exact strings and a test asserts the two
+# stay in step (test_skill_md_quotes_every_resolution_string).
+#
+# The invariant the prose relies on: a resolution either names where the key was
+# read (`header`, `column B`) or starts with `ignored — ` and says why nothing
+# was read. There is no third kind, so "did my mapping land" is answerable
+# without knowing this list by heart.
+RESOLUTION_HEADER = "header"
+RESOLUTION_COLUMN = "column {letter}"
+RESOLUTION_COLUMN_TAKEN = "ignored — column {letter} {source} {field}"
+RESOLUTION_TAKEN_BY_HEADER = "from its own header"
+RESOLUTION_TAKEN_BY_MAP = "already explicitly mapped to"
+# One field can hold one column per sheet. A second --map key aimed at a field
+# an earlier key already placed used to win silently while BOTH keys were
+# reported as read — measured on a tab with blank headers at B and C:
+# `--map "B=up_ga4_name,C=up_ga4_name"` reported `column B` and `column C`, and
+# the C values were what landed in taxonomy.json. Both were valid GA4
+# identifiers, so find_invalid_ga4_names could not see it either. That is the
+# original incident (a label column read as the name column) re-created by the
+# remediation for it, which is why the loser is refused out loud rather than
+# resolved last-key-wins.
+RESOLUTION_FIELD_TAKEN = "ignored — {field} already read from column {letter} by key {key}"
+# The key addressed nothing on this tab: not a header here, and not a column
+# letter within this tab's width (`ZZ` on a three-column sheet, or a numeric key
+# — see column_letter_to_index on why numbers are not column addresses).
+RESOLUTION_NO_MATCH = "ignored — no header or column on this tab matched this key"
+# The mapping was built but the tab was never harvested with it, so nothing was
+# read no matter where the key pointed. Reported because the old text ("column
+# C") was a claim about a column that was never consumed.
+RESOLUTION_UNUSED = "ignored — nothing was read from this tab ({reason})"
+UNUSED_NO_USER_PROPS = "no user-property name column here"
+UNUSED_NO_EVENTS = "no event name column here"
+UNUSED_OTHER_SHEET = "--sheet points at another tab"
+
+
 def _apply_overrides(header, aliases, overrides, context_rules=None):
     """Overlays an explicit --map on top of the automatic mapping (explicit wins).
 
@@ -123,15 +188,28 @@ def _apply_overrides(header, aliases, overrides, context_rules=None):
     - Only overrides whose key is in this aliases dictionary are applied in this
       pass (fields belonging to the other dictionary are skipped).
     - Resolve field conflicts: before assigning, remove any existing column
-      already holding the same field, to keep a 1:1 mapping.
+      already holding the same field, to keep a 1:1 mapping. A column the
+      *automatic* mapping chose is displaced silently — that is what "explicit
+      wins" means. A column another --map key placed is not: see
+      RESOLUTION_FIELD_TAKEN.
+
+    The returned resolution describes what happened, not what was asked for.
+    Every key of this pass's dictionary gets exactly one entry.
     """
     mapping, unmapped = detect_mapping(header, aliases)
     if context_rules is not None:
         mapping, unmapped = context_rules(header, mapping, unmapped)
     if not overrides:
-        return mapping, unmapped
+        return mapping, unmapped, {}
     valid_here = set(aliases)
-    overridden_headers = set()  # original headers (normalized) consumed by an override in this pass
+    overridden_keys = set()  # normalized --map keys consumed by a header match in this pass
+    explicitly_mapped_columns = set()  # column indices that were changed by explicit --map
+    resolution = {}
+    # field -> (key, column index) for fields placed by a --map key in this pass.
+    # Only --map placements are tracked: displacing an *automatic* mapping is the
+    # point of --map, while displacing another key's placement is a conflict
+    # between two explicit statements and cannot be resolved by picking one.
+    placed_by = {}
     for idx, h in enumerate(header):
         head = "" if h is None else str(h).strip()
         if not head:
@@ -148,15 +226,109 @@ def _apply_overrides(header, aliases, overrides, context_rules=None):
         if field not in valid_here:
             # A field that isn't this pass's concern (belongs to the other dictionary) is skipped here.
             continue
+        if field in placed_by and placed_by[field][0] != norm:
+            prev_key, prev_idx = placed_by[field]
+            resolution[norm] = RESOLUTION_FIELD_TAKEN.format(
+                field=field, letter=index_to_column_letter(prev_idx), key=prev_key)
+            continue
         # If this column was already automatically assigned to a different field, undo that assignment.
         for existing_field, existing_idx in list(mapping.items()):
             if existing_idx == idx:
                 mapping.pop(existing_field)
         mapping.pop(field, None)  # clear so the same field doesn't remain on a different column
         mapping[field] = idx
-        overridden_headers.add(norm)
-    unmapped = [h for h in unmapped if normalize(h) not in overridden_headers]
-    return mapping, unmapped
+        # The same key matching two identical headers is not a conflict — it is
+        # one statement about an ambiguous sheet, and the last match wins as it
+        # always has. Only a *different* key is refused above.
+        placed_by[field] = (norm, idx)
+        overridden_keys.add(norm)
+        explicitly_mapped_columns.add(idx)
+        resolution[norm] = RESOLUTION_HEADER
+    unmapped = [h for h in unmapped if normalize(h) not in overridden_keys]
+
+    # Column-letter fallback. Header text wins: a sheet whose header really is
+    # "B" keeps that meaning, and only a key that matched no header falls
+    # through to addressing a column. The fallback exists because a blank
+    # header cannot be named at all — it is skipped in detect_mapping, here,
+    # and in the diagnostics — so a letter is the only handle that always
+    # exists.
+    letter_headers = set()
+    claimed = _header_claimed_columns(header)
+    for key, field in overrides.items():
+        if key in overridden_keys:
+            continue
+        idx = column_letter_to_index(key)
+        if idx is None or idx >= len(header):
+            continue
+        if field not in KNOWN_FIELDS:
+            raise ValueError(
+                f"Unknown field in --map: {field!r}. "
+                f"Allowed fields: {', '.join(sorted(KNOWN_FIELDS))}"
+            )
+        if field not in valid_here:
+            continue
+        # A letter never takes a column that its own header already named.
+        # A --map key applies to every tab in the workbook, and the letter that
+        # addresses a blank header on one tab is an ordinary, correctly
+        # auto-detected column on another. Measured before this guard existed,
+        # on a three-tab workbook: `--map "B=up_ga4_name"` aimed at a blank
+        # header took the `타입` column on an unrelated tab, so "string" became
+        # the GA4 name for all three of its rows, _dedupe_by_name merged them
+        # into one, and three user properties disappeared with ok:true and zero
+        # warnings. `타입`/`type` is in USER_PROP_FIELD_ALIASES itself, so this
+        # is a shape the schema anticipates rather than an exotic neighbour.
+        #
+        # Refusing costs nothing the fallback was for: a blank header, an
+        # unrecognized header and a duplicated header all leave the column
+        # unmapped here, so the letter still reaches every column that has no
+        # other way of being named.
+        if idx in mapping.values() or idx in claimed:
+            taken = next((f for f, i in mapping.items() if i == idx), None) or claimed[idx]
+            # Said out loud rather than skipped silently. Silent reinterpretation
+            # is the failure this whole mechanism exists to remove, and on a
+            # multi-tab workbook this line is how the reader learns the letter
+            # meant something else over there.
+            if idx in explicitly_mapped_columns:
+                source = RESOLUTION_TAKEN_BY_MAP
+            else:
+                source = RESOLUTION_TAKEN_BY_HEADER
+            resolution[key] = RESOLUTION_COLUMN_TAKEN.format(
+                letter=index_to_column_letter(idx), source=source, field=taken)
+            continue
+        if field in placed_by:
+            # Same rule as the header half: the field is spoken for by another
+            # explicit key on this sheet. Taking it here would leave the earlier
+            # key reported as read while its column had been swapped out.
+            prev_key, prev_idx = placed_by[field]
+            resolution[key] = RESOLUTION_FIELD_TAKEN.format(
+                field=field, letter=index_to_column_letter(prev_idx), key=prev_key)
+            continue
+        mapping.pop(field, None)
+        mapping[field] = idx
+        placed_by[field] = (key, idx)
+        resolution[key] = RESOLUTION_COLUMN.format(letter=index_to_column_letter(idx))
+        head = "" if header[idx] is None else str(header[idx]).strip()
+        if head:
+            # The header-match half above already drops consumed headers from
+            # `unmapped`; a column reached by letter has to drop its header too.
+            # Otherwise that header stays in event_unmapped, where
+            # looks_like_param_column reads it and the needs_mapping diagnostics
+            # report a column that is, in fact, mapped.
+            letter_headers.add(normalize(head))
+    if letter_headers:
+        unmapped = [h for h in unmapped if normalize(h) not in letter_headers]
+    # A key that reached neither a header nor a column used to leave no trace at
+    # all: `--map "2=up_ga4_name"` came back ok:true with the key absent from
+    # map_resolution and no warning, and so did `ZZ` on a three-column sheet.
+    # "Nothing happened" is a resolution too, and it is the one a reader most
+    # needs to see, because the mapping they were told to make did not happen.
+    for key, field in overrides.items():
+        if key in resolution:
+            continue
+        if field in KNOWN_FIELDS and field not in valid_here:
+            continue  # belongs to the other dictionary; that pass reports it
+        resolution[key] = RESOLUTION_NO_MATCH
+    return mapping, unmapped, resolution
 
 
 # `items.` / `items[].` / `items[0].` — all three notations appear in real
@@ -377,8 +549,38 @@ def find_header_row(rows, overrides=None):
     # zero everywhere, falls back to row 0, and matches the overrides against
     # the title row. The user follows the needs_mapping hint and it still
     # fails, with no remaining way out.
+    #
+    # A key that addresses an existing column is excluded. It names a position,
+    # not a header, so letting it into the known-alias set makes any row holding
+    # a bare "B" — a title, a legend, a spacer — score as a header candidate.
+    # Same failure shape as the empty key parse_map_arg already drops, one
+    # alphabet apart.
+    #
+    # "Addresses an existing column" is the whole test, not "is alphabetic":
+    # `Cat`, `Attr` and `ActionKey` are ordinary header texts that happen to be
+    # all letters, and each resolves to a column index thousands or billions
+    # deep, which no sheet has. _apply_overrides applies the same bound
+    # (idx >= len(header) is ignored), so a key excluded here is exactly a key
+    # that could have been read as a column, and no other.
+    #
+    # A purely numeric key is excluded for the same reason one alphabet over. It
+    # cannot address a column — numbers are deliberately not column addresses,
+    # see column_letter_to_index — so it is almost always a 1-based index someone
+    # wrote by hand, and admitting it lets a legend row of column numbers win the
+    # search. Measured on a sheet whose row 0 was `1,2,3` and whose real header
+    # row 1 was `항목,코드,메모`: `--map "항목=up_name,2=up_ga4_name"` selected row
+    # 0, and the parse came back needs_mapping quoting `["1","2","3"]` as the
+    # headers. Dropping it costs only the rare sheet whose header cell really is
+    # the text "2": the key still matches that header once the row is found, it
+    # just no longer helps find it.
     if overrides:
-        known.update(overrides)
+        width = max((len(r) for r in rows[:HEADER_SEARCH_ROWS]), default=0)
+        for key in overrides:
+            if key.isdigit():
+                continue
+            idx = column_letter_to_index(key)
+            if idx is None or idx >= width:
+                known.add(key)
 
     best_idx, best_score = 0, -1
     for idx, row in enumerate(rows[:HEADER_SEARCH_ROWS]):
@@ -579,14 +781,22 @@ def build_user_properties(data_rows, mapping):
     scanned individually. This catches both a user-property block at the top
     and inline notation next to an event.
     Deduplication happens once, after build_from_sheets gathers all sheets.
+
+    `name` is the GA4 name when the sheet supplies one and the label otherwise
+    — the same fallback events use (`ga4_final = ga4 or label`). `label` is
+    filled only when the two are genuinely different columns, so an existing
+    single-column sheet keeps producing exactly what it produced before, with
+    label as None meaning "this sheet did not distinguish the two".
     """
     props = []
     for row in data_rows:
-        name = _cell(row, mapping.get("up_name"))
-        if not name:
+        label = _cell(row, mapping.get("up_name"))
+        ga4 = _cell(row, mapping.get("up_ga4_name"))
+        if not label and not ga4:
             continue
         props.append({
-            "name": name,
+            "name": ga4 or label,
+            "label": label if ga4 and label else None,
             "type": _cell(row, mapping.get("up_type")),
             "description": _cell(row, mapping.get("up_description")),
             "example": _cell(row, mapping.get("up_example")),
@@ -604,6 +814,72 @@ def _dedupe_by_name(items):
             continue
         seen.add(name)
         out.append(it)
+    return out
+
+
+def find_invalid_ga4_names(events, common_parameters=None, user_properties=None):
+    """Names that cannot be GA4 identifiers, grouped by where they came from.
+
+    Measured on a real taxonomy: a sheet kept the human label in one column and
+    the GA4 name in a column whose header cell was blank. The blank header is
+    skipped everywhere, so the labels were stored as names and the parse
+    reported ok. All 24 user properties were in fact registered and working;
+    the comparison step reported all 24 as "not registered", and the warning
+    that reached the user told them to delete 12 of them.
+
+    Only non-empty groups appear in the result, so `if find_invalid_ga4_names(...)`
+    reads as "something is wrong".
+    """
+    out = {}
+    bad_events = [e.get("ga4_name") for e in events
+                  if e.get("ga4_name") and not is_valid_ga4_name(e["ga4_name"])]
+    params = []
+    for e in events:
+        params.extend(p.get("name") for p in e.get("parameters", [])
+                      if p.get("name") and not is_valid_ga4_name(p["name"]))
+    params.extend(p.get("name") for p in (common_parameters or [])
+                  if p.get("name") and not is_valid_ga4_name(p["name"]))
+    bad_ups = [u.get("name") for u in (user_properties or [])
+               if u.get("name") and not is_valid_ga4_name(u["name"])]
+    if bad_events:
+        out["events"] = list(dict.fromkeys(bad_events))
+    if params:
+        out["parameters"] = list(dict.fromkeys(params))
+    if bad_ups:
+        out["user_properties"] = list(dict.fromkeys(bad_ups))
+    return out
+
+
+def describe_unnamed_columns(header, data_rows, limit=3):
+    """Columns whose header cell is blank but whose rows hold values.
+
+    These are invisible everywhere else: detect_mapping, _apply_overrides and
+    the needs_mapping diagnostics all skip a blank header, so the column
+    holding the GA4 names could not be seen, named, or mapped — and the
+    diagnostics gave no hint it existed. Sample values are the whole point: a
+    column with no header can only be identified by what is in it, and they are
+    what tells the reader which --map letter to use.
+
+    A blank header with no values under it is a spacer, not a forgotten label,
+    so it is not reported.
+    """
+    out = []
+    for idx, h in enumerate(header):
+        if str(h if h is not None else "").strip():
+            continue
+        samples = []
+        for row in data_rows:
+            value = _cell(row, idx)
+            if value:
+                samples.append(value)
+            if len(samples) >= limit:
+                break
+        if samples:
+            out.append({
+                "column": index_to_column_letter(idx),
+                "header": None,
+                "sample_values": samples,
+            })
     return out
 
 
@@ -673,6 +949,17 @@ def apply_param_types(events, common_parameters, types):
     return filled
 
 
+def _unused_resolution(read_as, reason):
+    """Rewrites a placement into "nothing was read here" for an unharvested tab.
+
+    A refusal is left alone: it already says nothing was read, and it names the
+    column that took the letter, which is the more useful of the two facts.
+    """
+    if read_as.startswith("ignored"):
+        return read_as
+    return RESOLUTION_UNUSED.format(reason=reason)
+
+
 def build_from_sheets(sheets: dict, overrides=None, sheet_name=None) -> dict:
     """Scans the sheets and builds events/common_parameters/user_properties.
 
@@ -709,6 +996,14 @@ def build_from_sheets(sheets: dict, overrides=None, sheet_name=None) -> dict:
     event_sheets = []
     event_unmapped, event_mapping = [], []
     found_event_sheet = False
+    # A list, not a dict, and every entry carries the sheet it came from. Each
+    # tab is interpreted on its own — the same key reads as a header on one tab
+    # and as a column letter on another — so merging the per-sheet dicts let the
+    # last tab overwrite the rest and the earlier interpretations vanished.
+    # Silent reinterpretation is exactly what this field exists to expose, and
+    # unnamed_columns (added alongside it) already carries `sheet`.
+    map_resolution = []
+    unnamed_columns = []
     for name, rows in sheets.items():
         if not rows:
             continue
@@ -716,14 +1011,34 @@ def build_from_sheets(sheets: dict, overrides=None, sheet_name=None) -> dict:
         header_idx = find_header_row(rows, overrides)
         header = rows[header_idx]
         data_rows = rows[header_idx + 1:]
-        emap, e_unmapped = _apply_overrides(header, EVENT_FIELD_ALIASES, overrides,
-                                            apply_event_context_rules)
-        umap, _ = _apply_overrides(header, USER_PROP_FIELD_ALIASES, overrides,
-                                   apply_user_prop_context_rules)
+        emap, e_unmapped, e_res = _apply_overrides(
+            header, EVENT_FIELD_ALIASES, overrides, apply_event_context_rules)
+        umap, _u_unmapped, u_res = _apply_overrides(
+            header, USER_PROP_FIELD_ALIASES, overrides, apply_user_prop_context_rules)
         is_event = "event_label" in emap or "ga4_name" in emap
         if sheet_name is not None and name != sheet_name:
             is_event = False  # Only the tab named by --sheet is treated as the event sheet.
         is_up = "up_name" in umap
+        # The two passes cannot disagree about one key on one sheet: each --map
+        # key belongs to exactly one alias dictionary, and the other pass skips
+        # it (`field not in valid_here`). So this merge is per sheet only.
+        #
+        # Reported after the two `is_` decisions, not before, because a mapping
+        # this tab is never harvested with reads nothing regardless of where the
+        # key pointed. Measured: `--map "E=up_ga4_name"` on an events-only tab
+        # reported `read_as: "column E"` with user_property_count 0 —
+        # build_user_properties never ran there. The entry described the intent
+        # and the reader had no way to tell it apart from a mapping that landed.
+        event_unused = UNUSED_OTHER_SHEET if (
+            sheet_name is not None and name != sheet_name) else UNUSED_NO_EVENTS
+        sheet_res = {}
+        for key, read_as in e_res.items():
+            sheet_res[key] = read_as if is_event else _unused_resolution(read_as, event_unused)
+        for key, read_as in u_res.items():
+            sheet_res[key] = read_as if is_up else _unused_resolution(
+                read_as, UNUSED_NO_USER_PROPS)
+        for key, read_as in sheet_res.items():
+            map_resolution.append({"sheet": name, "key": key, "read_as": read_as})
         if is_event:
             found_event_sheet = True
             event_sheets.append(name)
@@ -741,6 +1056,8 @@ def build_from_sheets(sheets: dict, overrides=None, sheet_name=None) -> dict:
                 "headers": [str(h).strip() for h in header if str(h).strip()],
                 "detected_event": emap,
             })
+        for col in describe_unnamed_columns(header, data_rows):
+            unnamed_columns.append({"sheet": name, **col})
     # Even if the event tab has no type column, fill it in from a reference tab
     # that only collects types, if one exists. The event tabs themselves are
     # excluded — their types were already read row by row.
@@ -760,6 +1077,8 @@ def build_from_sheets(sheets: dict, overrides=None, sheet_name=None) -> dict:
         "param_types_from_reference": typed_count,
         "case_only_duplicate_events": find_case_only_duplicate_events(events),
         "unrecognized_scopes": find_unrecognized_scopes(events, common_parameters),
+        "map_resolution": map_resolution,
+        "unnamed_columns": unnamed_columns,
     }
 
 
@@ -983,11 +1302,12 @@ def to_markdown(events, user_properties, common_parameters=None, registry=None):
     if user_properties:
         lines.append("## User Properties")
         lines.append("")
-        lines.append("| Property | Type | Description | Example Value |")
-        lines.append("|---|---|---|---|")
+        lines.append("| Property | Label | Type | Description | Example Value |")
+        lines.append("|---|---|---|---|---|")
         for up in user_properties:
             lines.append(
-                f"| {_md_cell(up['name'])} | {_md_cell(up['type'])} "
+                f"| {_md_cell(up['name'])} | {_md_cell(up.get('label') or '')} "
+                f"| {_md_cell(up['type'])} "
                 f"| {_md_cell(up['description'])} | {_md_cell(up['example'])} |"
             )
         lines.append("")
@@ -1272,7 +1592,7 @@ def main(argv=None):
         sys.exit(1)
 
     if not result["found_event_sheet"]:
-        print(json.dumps({
+        needs_mapping_payload = {
             "ok": False,
             "needs_mapping": True,
             "error": "Could not automatically recognize the event sheet.",
@@ -1281,14 +1601,23 @@ def main(argv=None):
                     'Example: --map "Event Name=event_label,GA4 Event Name=ga4_name". '
                     'Canonical fields: category,event_label,ga4_name,event_description,'
                     'param_name,param_type,param_description,param_example,param_scope',
-        }, ensure_ascii=False))
+        }
+        if result.get("unnamed_columns"):
+            needs_mapping_payload["unnamed_columns"] = result["unnamed_columns"]
+        # Carried on the failure too, not just on success. This is the response a
+        # --map run lands on when the keys missed, so it is exactly where "your
+        # key was read as nothing" has to be visible — otherwise the only advice
+        # available is "try --map again", which is what just failed.
+        if result.get("map_resolution"):
+            needs_mapping_payload["map_resolution"] = result["map_resolution"]
+        print(json.dumps(needs_mapping_payload, ensure_ascii=False))
         sys.exit(1)
 
     param_total = sum(len(e["parameters"]) for e in result["events"]) \
         + len(result.get("common_parameters", []))
     suspicious = [h for h in result.get("event_unmapped", []) if looks_like_param_column(h)]
     if "param_name" not in result.get("event_mapping", []) and suspicious and param_total == 0:
-        print(json.dumps({
+        needs_mapping_payload = {
             "ok": False,
             "needs_mapping": True,
             "error": "Parameter columns were not recognized; 0 parameters were parsed.",
@@ -1298,7 +1627,12 @@ def main(argv=None):
                     'so every parameter was dropped. Re-run with --map to assign them. '
                     'Example: --map "매개변수(이벤트 속성)=param_name,매개변수(이벤트 속성) 값=param_description". '
                     'Canonical fields: param_name,param_type,param_description,param_example,param_scope',
-        }, ensure_ascii=False))
+        }
+        if result.get("unnamed_columns"):
+            needs_mapping_payload["unnamed_columns"] = result["unnamed_columns"]
+        if result.get("map_resolution"):
+            needs_mapping_payload["map_resolution"] = result["map_resolution"]
+        print(json.dumps(needs_mapping_payload, ensure_ascii=False))
         sys.exit(1)
 
     _data, replaced = write_outputs(
@@ -1319,6 +1653,16 @@ def main(argv=None):
         payload["reused_column_map"] = dict(overrides)
     if reused_sheet:
         payload["reused_sheet_name"] = args.sheet_name
+    if result.get("unnamed_columns"):
+        payload["unnamed_columns"] = result["unnamed_columns"]
+    # How each --map key was actually read, **per sheet**: matched against
+    # header text, fell through to addressing a column by letter, or refused —
+    # see the RESOLUTION_* constants for every value and why each exists. A key
+    # that matched nothing is itself an entry now, so an empty list means only
+    # one thing: no --map was in force. That case shouldn't grow a key just to
+    # say so — matching how column_map/sheet_name are already handled above.
+    if result.get("map_resolution"):
+        payload["map_resolution"] = result["map_resolution"]
     # If an existing taxonomy was replaced, report the previous counts alongside
     # it — so the skill can immediately notice an accident like 31 events
     # becoming 1 (parsing the wrong file/sheet) and tell the user.
@@ -1380,6 +1724,26 @@ def main(argv=None):
             "the first event**; below or between events it becomes that event's parameters, "
             "silently. If these apply to every event, move the block above the first event and "
             "re-parse — otherwise analysis will think only that one event carries them."
+        )
+    # The one check that turns this class of failure from silent into visible.
+    # Everything else in this list warns about a plan that is wrong; this warns
+    # that the parse itself read the wrong column.
+    invalid = find_invalid_ga4_names(
+        result["events"], result.get("common_parameters"), result["user_properties"])
+    if invalid:
+        listed = "; ".join(
+            f"{group} ({len(names)}): " + ", ".join(names[:6])
+            + ("…" if len(names) > 6 else "")
+            for group, names in invalid.items())
+        warnings.append(
+            "These names cannot be GA4 identifiers — a GA4 name starts with a letter and "
+            f"holds only letters, digits and underscores: {listed}. The usual cause is a "
+            "sheet that keeps the human-readable label in one column and the GA4 name in "
+            "another, where only the label column was recognized. Check the sheet's columns "
+            "before passing any of this on: if a name column exists, map it with --map and "
+            "re-parse. Left as is, the comparison step reports every one of these as 'not "
+            "registered', which reads as a broken implementation rather than a parsing "
+            "mistake."
         )
     # Common parameters get the same treatment as event parameters here. They
     # ride on every event, so an items-array name left unscoped in the common

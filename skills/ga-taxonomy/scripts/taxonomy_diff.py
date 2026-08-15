@@ -214,6 +214,54 @@ def _defined_user_properties(taxonomy):
     return out
 
 
+def _invalid_ga4_names(taxonomy):
+    """Taxonomy names that cannot be GA4 identifiers, grouped by section.
+
+    parse_taxonomy warns about these at parse time, but the warning lives only
+    in that one response: nothing is recorded in taxonomy.json, and this script
+    starts from the file. A later session that opens with "compare against live
+    data" enters the comparison with no warning anywhere — which is the original
+    incident exactly. Measured on a real taxonomy: 24 user properties, all
+    correctly registered, every one reported as missing, and the advice that
+    reached the marketer was to delete 12 of them.
+
+    The verdict is a rule, not a guess (support.google.com/analytics/answer/
+    13316687): a GA4 name starts with a letter and holds only letters, digits
+    and underscores, so a name outside that shape can never have been collected
+    or registered under it. Every comparison verdict about such a name is
+    therefore meaningless rather than merely uncertain — which is why it is said
+    here instead of being left for the reader to infer from a wall of
+    "not registered".
+    """
+    out = {}
+    if not isinstance(taxonomy, dict):
+        return out
+    valid = taxonomy_schema.is_valid_ga4_name
+    groups = (
+        ("events", _event_names(taxonomy)),
+        ("parameters", [n for n, _scope in _defined_parameters(taxonomy)]),
+        ("user_properties", [n for n, _scope in _defined_user_properties(taxonomy)]),
+    )
+    for key, names in groups:
+        bad = list(dict.fromkeys(n for n in names if not valid(n)))
+        if bad:
+            out[key] = bad
+    if out:
+        out["hint"] = (
+            "These names cannot be GA4 identifiers (a GA4 name starts with a letter and "
+            "holds only letters, digits and underscores), so GA4 could never have "
+            "collected or registered them under these names. Every verdict about them "
+            "below is meaningless, not merely negative — do not report them as missing "
+            "implementations or missing registrations. The usual cause is a taxonomy "
+            "parsed from a sheet that keeps the human-readable label in one column and "
+            "the GA4 name in another, where only the label column was recognized. "
+            "Re-parse the sheet with the name column mapped and compare again:\n"
+            f"  .ga4/venv/bin/python {sibling_script('ga-taxonomy', 'parse_taxonomy.py')} "
+            '"<file or URL>" --map "<column letter>=up_ga4_name"'
+        )
+    return out
+
+
 def parse_scope_vocabulary():
     """The scope words parse_taxonomy accepts, for quoting back in a hint.
 
@@ -419,9 +467,14 @@ def build_report():
             }
 
     days = collected.get("days")
-    report = {
-        "ok": True,
-        "days": days,
+    report = {"ok": True, "days": days}
+    # Placed above the buckets rather than appended after them: it decides how
+    # every bucket below should be read, and a reader who meets it last has
+    # already drawn the wrong conclusion.
+    invalid = _invalid_ga4_names(taxonomy)
+    if invalid:
+        report["invalid_names"] = invalid
+    report.update({
         "defined_not_seen_recently": d["defined_not_seen_recently"],
         "collected_but_undefined": d["collected_but_undefined"],
         "auto_collected_undocumented": d["auto_collected_undocumented"],
@@ -434,7 +487,7 @@ def build_report():
         },
         "parameters": parameters,
         "user_properties": user_properties,
-    }
+    })
     if "near_misses" in d:
         report["near_misses"] = d["near_misses"]
     report.update(_cache_freshness(collected))

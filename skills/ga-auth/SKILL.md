@@ -107,15 +107,24 @@ Then run it (this blocks until the browser flow completes, so use a generous tim
    ```
 2. Present it grouped by account for readability, and have the user pick which property to use. If there are many, summarize counts per account and have them pick a representative property.
 3. **If the list is empty (`[]`)** — authentication succeeded, but this account has no accessible GA4 properties. The most common cause is **logging in with the wrong account**. Confirm the account has GA4 access, and if needed, **log in again** with the correct account (see the re-login note below).
-4. Look up the property's currency and timezone — the listing above doesn't carry them:
+4. Look up the property's currency, timezone and data streams — the listing above doesn't carry them:
    ```bash
    .ga4/venv/bin/python {SKILLS_DIR}/ga-auth/scripts/ga4_admin.py get-property <PROPERTY_ID>
    ```
-5. Save the selection, passing both through:
+   The same call reports `data_streams` and `platforms` — whether this property
+   collects from the web, an iOS app, an Android app, or several at once. **Tell
+   the marketer what it found in one line** ("this property has a website and an
+   iOS app"), because it is the first thing they can confirm or correct, and
+   because every later skill reasons from it.
+
+   If `platforms` is `[]`, the property has no data streams at all and is
+   collecting nothing — say so plainly rather than moving on. If the keys are
+   absent, the lookup failed; that is not fatal, so continue without them.
+5. Save the selection, passing every value from step 4 through:
    ```bash
    python3 {SKILLS_DIR}/ga-auth/scripts/ga4_auth.py save-property <PROPERTY_ID> \
      --name "<NAME>" --account "<ACCOUNT>" --currency "<CURRENCY_CODE>" --time-zone "<TIME_ZONE>" \
-     --retention-months "<EVENT_DATA_RETENTION_MONTHS>"
+     --retention-months "<EVENT_DATA_RETENTION_MONTHS>" --platforms "<PLATFORMS>"
    ```
    **Don't skip the lookup.** Neither value can be inferred, and both change what an answer means:
    a property measured during development runs on `Asia/Seoul` time while reporting revenue in
@@ -131,6 +140,21 @@ Then run it (this blocks until the browser flow completes, so use a generous tim
    period answers normally. Without this value ga-use cannot tell that empty funnel apart from
    "nobody converted" — it says so explicitly rather than staying silent, so the marketer learns
    the check did not run instead of hearing a confident zero.
+   `--platforms` takes the `platforms` array from step 4 as a comma-separated
+   list in **GA4's own spelling** — `web`, `iOS`, `Android`. Do not lowercase
+   them: these are the values GA4's `platform` dimension returns, so a filter
+   built from `ios` matches nothing and reports no error. (The script now
+   corrects casing as a backstop, but write the right spelling anyway — the
+   backstop only knows the four values GA4 uses today.) If step 4 said the
+   property has no streams, pass `none`; if the lookup failed, leave the flag
+   out, which stores "not known" rather than a guess. If the array contains
+   `unknown`, **pass it through as-is** alongside the others — it means a stream
+   could not be classified, and dropping it would turn "we could not tell" into
+   a confident platform answer downstream.
+   **This command rewrites `config.json` from scratch**, so treat steps 4 and 5
+   as a pair: any flag you omit is stored as `null`, even if the previous save
+   had a value for it. Re-running step 5 alone to refresh the platform list
+   would wipe the currency, timezone and retention with it.
 
 ### Re-login to switch accounts
 To log in again with a different account, re-run `ga4_login.py` (it uses `prompt=consent`, so the account picker appears cleanly).

@@ -41,12 +41,26 @@ The audience is **non-technical marketers**. Follow these rules:
   slightly — the alias dictionary auto-recognizes them.** If auto-recognition is ambiguous,
   the parser emits `needs_mapping`; map the columns with `--map "original-header=canonical-field,..."`
   and re-run to correct it (this is a mapping fix, not a rejection).
+
+- **`--map` can address a column by its spreadsheet letter** — `--map "B=up_ga4_name"` —
+  which is the only way to reach a column whose header cell is blank. Header text
+  wins: if the sheet really has a header named `B`, that is what the key means,
+  and a letter is refused on any sheet where that column's own header already
+  names a field. The response's `map_resolution` says how each key was read **on
+  each sheet** (a `--map` key applies to the whole workbook, and one letter is a
+  different column on every tab). Numeric indexes are not accepted, because
+  0-based and 1-based are both defensible and the reader cannot tell which was
+  meant.
 - **A mapping only has to be given once.** It is stored with the taxonomy, so re-syncing the
   same sheet later needs no `--map` at all — just re-run with the source. The response says
   `reused_column_map` when that happened. This only applies to the **same source**: a mapping
   describes one sheet's headers, and reusing it across sheets would map the wrong columns
   without erroring. A taxonomy saved before this existed has no stored mapping, so pass
   `--map` once more and it will be remembered from then on. `--sheet` is remembered the same way.
+  **A stored mapping stays in force until an explicit `--map` replaces it.** Re-running
+  without the flag does not clear it, and neither does `--map ""` — an empty value parses
+  to no keys at all, which is what triggers the reuse. To get rid of one, pass the corrected
+  mapping, or roll the taxonomy back with `taxonomy_restore.py`.
 
 ## Interpreter Rules
 - `taxonomy_diff.py`, `taxonomy_draft.py`, `taxonomy_restore.py`: system `python3` (stdlib)
@@ -78,6 +92,32 @@ python3 {SKILLS_DIR}/ga-auth/scripts/ga4_status.py
 If `deps_ready` is `false` and `missing_packages` includes `ga-taxonomy`, **run the
 accompanying `deps_fix` command yourself** (explain in one line: "I'll install the libraries
 needed to read the taxonomy sheet"), re-check, then proceed. Don't ask the marketer to run pip.
+
+## Platform Context
+
+The status check reports `platforms` — which platforms this property collects
+from, in GA4's own spelling (`web`, `iOS`, `Android`, or `unknown`). It changes
+which events and dimensions can exist at all, so read it before concluding
+anything is missing.
+
+- **`null` means it was never looked up. Do not assume a platform.** Guessing
+  one is the exact failure this field exists to prevent. Re-run
+  `.ga4/venv/bin/python {SKILLS_DIR}/ga-auth/scripts/ga4_admin.py get-property <PROPERTY_ID>`
+  and save it through the ga-auth skill's **Step 4's items 4 and 5**: the save
+  rebuilds `config.json` from scratch, so currency, timezone and retention must
+  be passed again in that same command or they drop to `null` — which costs
+  ga-use the currency it reports revenue in (realtime responses carry no
+  metadata at all) and the retention value behind its empty-funnel check.
+- **`[]` means the property has no data streams** — it is collecting nothing.
+- **An `unknown` entry means a stream could not be classified**, so the list is
+  not a complete answer. Do not read a missing `web` as "app-only" while
+  `unknown` is present: say the property could not be classified rather than
+  applying a web-only or app-only judgement to it.
+- **If `platforms_age_days` is over 180**, the list may predate a platform the
+  team has since added. Re-check before relying on it.
+- `platforms` is which streams are **configured**; the `platform` dimension is
+  which traffic **actually arrived**. A configured stream can still have zero
+  data, so do not state one as if it were the other.
 
 ## Scenario A: A taxonomy already exists (file or Google Sheets URL)
 1. Get the input — a **Google Sheets URL** or a **local xlsx/csv path**.
@@ -128,6 +168,15 @@ needed to read the taxonomy sheet"), re-check, then proceed. Don't ask the marke
        where the scope was filled in and to `customEvent:item_id` where it was blank, and
        those are genuinely different values. Ask the author to fill in `item`, unless the
        event really is non-ecommerce and the parameter really is event-level.
+     - **On an app property, the items-array warning can be wrong for
+       `in_app_purchase`.** Firebase collects that event automatically and sends
+       `product_id`, `price`, `quantity`, `currency`, `value`, `subscription`,
+       `free_trial` and `introductory_price` as **flat event parameters** — there
+       is no items array. So a blank scope defaulting to event is correct there,
+       and steering the author to `item` makes `price` resolve to `itemRevenue`,
+       a number that will never populate. Say this instead of relaying the
+       warning. The same does not hold for a custom event the team named
+       `in_app_purchase` itself — ask which it is if it is not clear.
      - a GA4 collection-limit warning: the taxonomy plans more than GA4 will collect.
        **Nothing fails at parse time — it fails months later in production, quietly.** The
        25-event-parameter one is the expensive case: Google's wording is that Analytics
@@ -138,6 +187,98 @@ needed to read the taxonomy sheet"), re-check, then proceed. Don't ask the marke
        `custom_dims.py fetch` and re-parse **before** telling the user anything needs
        registering — otherwise you send them to register what they already have, or
        hand them a name that was deleted and will 400 at query time.
+
+     - an invalid-GA4-name warning: names that cannot be GA4 identifiers. A GA4
+       name starts with a letter and holds only letters, digits and underscores,
+       so a Korean label is definitively not one — this warning has no false
+       positives. **Do not pass it to the user as a taxonomy problem.** The usual
+       cause is a sheet that keeps the human label in one column and the GA4 name
+       in another, where only the label column was recognized. Look at
+       `unnamed_columns` in the same response: a column with no header and values
+       like `user_grade` is the name column. Map it by its spreadsheet letter and
+       re-parse: `--map "<letter>=up_ga4_name"` for user properties, `ga4_name`
+       for events. The mapping is stored, so later syncs of the same sheet need
+       no flag.
+
+       **Then read the response. Do not assume the mapping landed where you meant
+       it.** A `--map` key applies to every tab in the workbook, and one letter is
+       a different column on every tab. Two fields report what actually happened:
+
+       - `map_resolution` — one entry per key **per sheet**, and every entry is
+         one of two kinds. `header` (it matched that sheet's header text) or
+         `column <letter>` (it addressed the column by letter) means the key
+         **was read there**. Anything starting with `ignored — ` means **nothing
+         was read on that tab**, and the rest of the line says why:
+         - `ignored — column <letter> from its own header <field>` — that column
+           is already named by its own header. This is why an ordinary
+           `타입`/`Type` column on a neighbouring tab is safe from the letter.
+         - `ignored — column <letter> already explicitly mapped to <field>` —
+           another key in the same `--map` took that column first.
+         - `ignored — <field> already read from column <letter> by key <key>` —
+           two keys asked for the same field on one tab; see below.
+         - `ignored — no header or column on this tab matched this key` — the key
+           names no header here and is not a column letter within this tab's
+           width. A **number is never a column address**: `--map "2=up_ga4_name"`
+           addresses nothing at all. Write the spreadsheet letter, `B`.
+         - `ignored — nothing was read from this tab (<reason>)` — the tab holds
+           nothing of that kind to collect (or `--sheet` points at another tab),
+           so the mapping was built and never used.
+
+         Confirm the tab you meant says `header` or `column <letter>`. Every
+         other value leaves that tab exactly as it was.
+       - `unnamed_columns` — which sheet and column had no header, with sample
+         values. That is the column the letter belongs on.
+
+       Then re-read the warning itself: the names from the tab you mapped should
+       be gone. Names still listed from **other** tabs are those tabs' own copy of
+       the problem, not a sign this mapping failed. Check whether they have an
+       `unnamed_columns` entry of their own.
+
+       **One field gets one column per tab, so two keys for the same field only
+       work when they land on different tabs.** `--map "B=up_ga4_name,C=up_ga4_name"`
+       is right when the unnamed column is B on one tab and C on another *and*
+       each letter is an ordinary named column on the other tab — measured on
+       such a workbook, both tabs mapped and all four user properties kept their
+       GA4 names. Where **both** letters are reachable on one tab (two unnamed
+       columns — say a name column and a notes column), the first key in the
+       `--map` string wins and the second is refused: measured on one such tab,
+       `"B=…,C=…"` stored column B and `"C=…,B=…"` stored column C. So before
+       passing two keys, read `unnamed_columns`. If both candidates sit on the
+       **same** tab, pass only the letter whose `sample_values` are GA4 names —
+       the other one cannot be mapped in the same run, and it is usually not
+       wanted anyway. If a tab has no GA4 name column at all, no mapping can
+       invent one; that sheet has to gain the column, which is the moment to say
+       so to the user.
+
+       **`--sheet` does not narrow any of this.** It only chooses which tab is
+       read as the event sheet; user properties are still collected from every
+       tab and a `--map` key still applies to every tab. A user-property tab is
+       not a valid `--sheet` target either — it comes back `needs_mapping`,
+       because it has no event columns.
+
+       **Re-parsing without `--map` does not undo a mapping.** A successful parse
+       stores it in `taxonomy.json` and the next run reuses it (the response says
+       `reused_column_map`). To change it, pass the corrected `--map` — an
+       explicit one always replaces the stored one. To undo the parse itself,
+       roll the taxonomy back:
+
+       ```bash
+       python3 {SKILLS_DIR}/ga-taxonomy/scripts/taxonomy_restore.py            # list generations
+       python3 {SKILLS_DIR}/ga-taxonomy/scripts/taxonomy_restore.py -g latest  # roll back
+       ```
+
+       That restores `taxonomy.json` and `taxonomy.md` together, and the restored
+       file carries the mapping that was in force at that generation — so the
+       next flag-less re-parse behaves as it did then. Use the `user_property_count`
+       in the listing to pick the generation with the user.
+
+       **Never carry on to the comparison step while this warning stands** — with
+       labels stored as names, every one of them comes back "not registered",
+       which reads as a broken implementation. Measured on a real taxonomy: 24
+       user properties, all correctly registered, all reported as missing.
+       `taxonomy_diff.py` checks this independently and reports `invalid_names`,
+       so a later session that starts at the comparison step is not left without
+       the warning — but do not rely on that to skip fixing the parse.
    - **If `case_only_duplicate_events` is present, ask the user before moving
      on.** Two event names differing only by case (e.g. `Purchase` vs `purchase`) were kept as
      separate events, and their parameters were split between them. GA4 sends one exact name,
@@ -213,6 +354,18 @@ needed to read the taxonomy sheet"), re-check, then proceed. Don't ask the marke
    ```
 4. Explain the result in human-friendly terms.
 
+   **If `invalid_names` is present, stop and deal with it before reading anything
+   else.** These taxonomy names cannot be GA4 identifiers (a GA4 name starts with a
+   letter and holds only letters, digits and underscores), so GA4 could never have
+   collected or registered them under those names. Every verdict below about them is
+   meaningless, not merely negative — reporting them as missing implementations or
+   missing registrations is the original incident: 24 correctly registered user
+   properties reported as 24 missing, with a recommendation to delete 12 of them.
+   This is the same condition the parse-time warning raises, re-checked here because
+   nothing about it is recorded in `taxonomy.json` and a session that starts at this
+   step never saw the parse. Fix the parse first (Scenario A's invalid-GA4-name
+   guidance), then reconcile again.
+
    **Events**:
    - `defined_not_seen_recently`: **Defined but hasn't come in during the last `days` days.**
      Don't jump to "missing implementation." A narrow lookback window will flag a
@@ -221,6 +374,27 @@ needed to read the taxonomy sheet"), re-check, then proceed. Don't ask the marke
      When telling the user, always state the window ("hasn't come in over the last 30
      days"), and if it looks like an implementation problem, **check a longer window
      first** before concluding: `ga4_events.py list --days 365` -> reconcile again.
+
+   **Check the platform before calling anything a missing implementation.** An
+   event that cannot exist on this property's streams will never appear, and
+   no lookback window will change that — sending the user to
+   `ga4_events.py list --days 365` for one wastes their time and reads as the
+   tool being broken.
+   - **App-only property** (`platforms` is `["iOS"]`, `["Android"]`, or both,
+     and nothing else): `page_view`, `scroll`, `click`, `file_download`,
+     `form_start`, `form_submit`, `first_visit`, and `view_search_results` are
+     web enhanced-measurement events. They will not arrive.
+   - **Web-only property** (`platforms` is exactly `["web"]`): `first_open`,
+     `screen_view`, `in_app_purchase`, `app_update`, `app_remove`,
+     `app_exception`, `os_update`, the `app_store_*` set, and the
+     `notification_*` set are app events. They will not arrive.
+   - **Mixed property** (both web and app): both sets are legitimate. Do not
+     apply either judgement.
+   - **`unknown` in the list, or `[]`, or `null`**: the streams could not be
+     classified (or were never looked up), so **apply none of the three**. Say
+     the platform is unconfirmed and offer to re-check — a missing `web` here
+     is "we could not tell", not "app-only", and turning it into one is the
+     confident wrong answer this whole section exists to prevent.
    - `near_misses`: **Look at these first** if present. These are pairs where the taxonomy
      name and the live name differ only in spelling
      (observed case: taxonomy `click_button_cosulting_group` vs. live
@@ -294,7 +468,8 @@ needed to read the taxonomy sheet"), re-check, then proceed. Don't ask the marke
 - Runtime state: project-local `.ga4/` (gitignored)
   - `taxonomy.json`: the parsed taxonomy (plan) — events (label/ga4_name/parameters[type])
     + common_parameters (common parameters not belonging to a specific event) +
-    user_properties
+    user_properties. Each user property has `name` (the GA4 name) and `label` (the
+    human-readable name, `null` when the sheet never separated the two).
   - `taxonomy.md`: a human-readable taxonomy summary. Its parameter table has a **query
     name** column (`method (standard)` / `customEvent:author` / `customEvent:stay_time
     (metric)` / `Not registered — cannot query`) so ga-use doesn't query with the wrong
