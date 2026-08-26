@@ -147,12 +147,37 @@ The audience is **non-technical marketers**:
 ## Common Request Patterns
 - **Top-N**: `order_bys` (desc) + `limit`. Example: top 10 events by count. (Pivots are
   per-axis, so this goes in `pivots[].order_bys` / `pivots[].limit`.)
-- **Do not sum rows to get a total.** Metrics ending in `~Users`, `sessions`, rates, and
-  averages are deduplicated values — summing per-dimension rows inflates them beyond the
-  real total (measured on a live property: summing daily `activeUsers` over a month came
-  out 13% above the true total). If the response carries `non_additive_metrics`/`note`, this applies.
+- **Sorting by `dimension` uses GA4's lexical order, not numeric or calendar order.**
+  `hour`/`minute` are unpadded, so this script requests NUMERIC order type for those two
+  automatically — no action needed. `dayOfWeekName` and `appVersion` have the same problem with
+  **no server-side fix** (text and multi-part strings respectively; NUMERIC order type does not
+  help either — measured live for both), so a `note` warns instead: for `dayOfWeekName`, sort by
+  `dayOfWeek` (0=Sunday..6=Saturday) and keep the name for display; for `appVersion`, there is no
+  substitute dimension — sort the returned rows yourself by parsing each version's dot-separated
+  parts as integers. Any other numeric-looking dimension (including custom ones) can have the same
+  problem — see `references/analysis-guide.md` for the full list of what's safe.
+- **Do not sum rows to get a total.** Metrics ending in `~Users` and `sessions` are
+  deduplicated values — summing per-dimension rows inflates them beyond the real total
+  (measured on a live property: summing daily `activeUsers` over a month came out 13% above
+  the true total). Rates and averages are unsafe to sum for a different reason: they were
+  never deduplicated, the arithmetic of summing/averaging them across rows is simply invalid.
+  If the response carries `non_additive_metrics`/`note`, this applies — the note explains
+  which reason applies to which metric rather than blaming deduplication for all of them.
   If you need a total, **query once more** with the same period but no `dimensions`.
   Count-type metrics like `eventCount` can be safely summed.
+- **`totalUsers` and `activeUsers` are not interchangeable.** `totalUsers` counts any user who
+  logged an event; `activeUsers` requires an engagement signal, so the two commonly differ
+  (measured live: 99 vs 124 over the same period, a 25% gap). GA4's own `*PerUser` metrics
+  (`sessionsPerUser`, etc.) divide by `activeUsers`, not `totalUsers` — don't hand-compute a
+  "per user" figure against `totalUsers` and call it more correct; use the metric GA4 already
+  provides, or `activeUsers` if you must divide by hand.
+- **`dauPerMau`/`dauPerWau`/`wauPerMau` break the "no dimensions = safe total" rule
+  above.** These are rolling day-by-day ratios, and over a period longer than one day
+  GA4's own no-dimension aggregate is a **sum of the daily values**, not a period ratio
+  — measured live, exactly (a 6-day query's no-dimension total matched the same days
+  summed by hand to double-precision). If the response carries a note naming one of
+  these, request the metric for a single day instead, or break it out by `date` and
+  read each day on its own.
 - **A revenue-based expression metric can come back as the raw revenue, not the ratio.**
   An expression like `totalRevenue/eventCount` (average order value) requested on its own
   returns `totalRevenue` itself unless `totalRevenue` is also listed in `metrics` (measured
@@ -178,20 +203,36 @@ The audience is **non-technical marketers**:
   came back far smaller than its true total (measured ~13x off). Don't quote that raw column from
   this response — re-query it without the expression, or narrow the query so sampling doesn't
   trigger. (Item-scope `itemRevenue` and count metrics don't drift and aren't flagged.)
-- **A daily series can be missing days.** GA4 drops a row when every requested metric is
-  zero for it, so a zero-sales day vanishes from a revenue-by-date query. If the response
-  carries `missing_dates`, those days are **real zeros**, not missing data — include them
-  when averaging (dividing by the returned rows alone runs high) and don't let a trend line
-  join across them.
+- **A daily (or monthly) series can be missing rows.** GA4 drops a row when every requested
+  metric is zero for it, so a zero-sales day vanishes from a revenue-by-`date` query — and the
+  same happens one granularity up for a `yearMonth` breakdown (measured live: a 12-month
+  subscription-revenue query returned only 4 of 12 months). If the response carries
+  `missing_dates`, those rows are **real zeros**, not missing data — include them when
+  averaging (dividing by the returned rows alone runs high) and don't let a trend line join
+  across them.
 - **`(not set)` is not a category.** If the response carries `unset_dimensions`, GA4 received
   no value for those rows. Never report it as the top item — on a live property "top coupons
   by revenue" ranks `(not set)` first, meaning "no coupon was used". When a dimension is
-  listed under `fully_unset`, no row has a value at all: the event fires but the site never
-  attaches that parameter, so report a tracking gap rather than a breakdown.
+  listed under `fully_unset`, no row has a value at all: the event fires but the app or site
+  never attaches that parameter, so report a tracking gap rather than a breakdown.
 
   **Before calling `fully_unset` a tracking gap, check the platform.** A dimension
   that does not apply to this property's streams comes back entirely `(not set)`
-  even when the implementation is perfect.
+  even when the implementation is perfect. The response already does this check
+  itself when config.json's `platforms` is on file, across **24 dimensions**: the
+  web-stream side is the 9-member page family, `browser`/`browserVersion`, and the
+  whole 12-member Enhanced Measurement family (outbound click, file download,
+  video, scroll); the app-stream side is `appVersion`. Those are listed separately
+  under `unset_dimensions.platform_mismatched` and the `note` says "expected, not a
+  tracking gap" instead of blaming the app or site.
+
+  Still apply the reasoning below yourself in the three cases the check stays
+  silent on: when `platforms` isn't on file at all; when it contains `unknown`
+  (a stream that could not be classified means the list isn't a complete answer,
+  so no web/app judgement is applied — see the `platforms` notes above); and for
+  a fully-unset dimension outside those 24 (`unifiedScreenName` included — it's
+  cross-platform, so a real gap there stays unflagged, as do `searchTerm` and the
+  `contentGroup` family, which need manual instrumentation on either platform).
 
   There are three families here, not two. `pagePath`, `pageTitle` and
   `landingPagePlusQueryString` are **web-stream** dimensions; `appVersion` is
@@ -221,29 +262,51 @@ The audience is **non-technical marketers**:
 
 - **A zero can mean "never tracked".** If the response carries `uninstrumented_metrics`,
   the metric reads 0 because the event behind it has never been recorded on this property —
-  not because nothing happened. Report it as a tracking gap ("the site never sends the
+  not because nothing happened. Report it as a tracking gap ("the app or site never sends the
   `refund` event"), **never as a business result** ("there were no refunds"). The second one
   ends the conversation with a false fact the marketer will act on. The key lists every event
   that could fill the metric — quote the list, since a purchase on an app arrives as
   `in_app_purchase`, not `purchase`. If the event inventory on file is stale the note hedges
   ("may mean not tracked") and asks to refresh it; pass that hedge through rather than
   reporting a certainty the data cannot support.
+- **A metric can also read 0 because its stream type doesn't exist here — a third
+  reading, distinct from "never tracked."** `scrolledUsers` (and any future metric like
+  it) depends on a web-only GA4 Enhanced Measurement event with no app-stream
+  counterpart, so on an app-only property it can never be anything but 0 — not a
+  tracking gap someone could fix by adding an event, and not a business zero. If the
+  response carries `platform_mismatched_metrics`, say so explicitly rather than
+  reaching for either of the other two framings.
+- **Purchase revenue beside zero purchases is subscription revenue.** If a
+  `purchaseRevenue`/`grossPurchaseRevenue` is non-zero while every requested
+  purchase-count/purchaser metric is 0, the response carries
+  `subscription_revenue`. On app-store subscription apps GA4 counts the
+  `app_store_subscription_*` events into revenue and into `transactions` but
+  not into the purchase counts — so the zeros are by design, not a data gap.
+  Report the revenue as recurring subscription revenue, and **do not compute
+  an average order value from it**: `purchaseRevenue/ecommercePurchases`
+  comes back 0 for this shape and would read as zero-priced orders.
 - **An empty funnel may be data retention, not zero conversions.** Retention limits funnels
   and explorations but **not** standard reports, so a period past it makes `ga4_funnel.py`
   return zero rows with no error while `ga4_query.py` answers the same period normally.
   Measured on a 14-month property: a January-2025 funnel gave nothing, `runReport` gave 783
   `add_to_cart` and 136 `purchase`. If the response carries `beyond_retention_days`, say the
   funnel cannot reach that far and verify the events with a query — **never report it as zero
-  conversions**, and disregard the `steps_without_data` note in that case, which would
-  otherwise confirm the wrong conclusion. **The absence of that key is not an all-clear** —
+  conversions**. The `steps_without_data` note itself is already softened when this applies
+  (it no longer flatly says "usually means zero users"), but still lead with the retention
+  explanation rather than the missing-steps one. **The absence of `beyond_retention_days` is
+  not an all-clear** —
   it is also absent when the retention setting was never recorded. An empty funnel then
   carries a note saying the check could not run; pass that on and verify with `ga4_query.py`
   rather than reporting a zero. Re-selecting the property with ga-auth records the setting.
 - **A funnel breakdown carries aggregate rows.** If the response lists
-  `reserved_total_row_indexes`, those rows are not categories. A `RESERVED_TOTAL` row already
-  equals the sum of the rows beside it, so adding everything up **reports double the real
-  total**; a `RESERVED_(other)` row is the collapsed long tail, which belongs in a total but
-  cannot be broken down further. Exclude them from any ranking or share-of-total you present.
+  `reserved_total_row_indexes`, those rows are not categories. For a real breakdown dimension
+  (`funnel_breakdown`), a `RESERVED_TOTAL` row already equals the sum of the rows beside it, so
+  adding everything up **reports double the real total**. For a period comparison (2+
+  `date_ranges`, `dateRange` header) it's the opposite: a user active in more than one compared
+  period is counted once in the total but once per period beside it, so the rows can sum to
+  **more than** the total — do not expect them to match either way, just exclude the aggregate
+  rows from any ranking or share-of-total you present. A `RESERVED_(other)` row is a third case —
+  the collapsed long tail, which belongs in a total but cannot be broken down further.
 - **The last two days are still moving.** GA4 keeps processing for 24-48 hours, so a period
   ending at `today` or `yesterday` will change. If the response carries `unsettled_ranges`,
   **never report a recent dip as a real decline** — say the data is still settling, or end the
@@ -260,8 +323,8 @@ The audience is **non-technical marketers**:
   (numeric conditions).
 
 ## Realtime Snapshot (last 30 minutes)
-Use `ga4_realtime.py` for realtime questions like "who's on the site right now" or "what
-just happened" (a separate endpoint):
+Use `ga4_realtime.py` for realtime questions like "who's active on the app or site right now"
+or "what just happened" (a separate endpoint):
 ```bash
 echo '<request JSON>' | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_realtime.py
 ```
@@ -295,7 +358,11 @@ echo '<request JSON>' | .ga4/venv/bin/python {SKILLS_DIR}/ga-use/scripts/ga4_piv
   in practice: with a single pivot, GA4 silently returns no `aggregates` at all (no error). Add a
   second pivot over any dimension to unlock it. If you request `metric_aggregations` on a single
   pivot, the response now carries a `note` saying the total was silently dropped and how to fix
-  it — don't hand-sum the rows for the total instead (a deduplicated metric would come out high).
+  it — don't hand-sum the rows for the total instead. The note states why: a truncated axis
+  (the common case — see `pivot_axes[].truncated`) means the rows don't cover every value in
+  the first place, and a deduplicated metric (users, sessions) would come out too high even
+  on an untruncated axis; it names whichever actually applies rather than always blaming
+  deduplication.
 - The response's `pivot_axes` is **per-axis** truncation info (`returned_values`,
   `total_row_count`, `truncated`, in the same order as `pivots`). If any axis was truncated,
   the top-level `truncated` also becomes true, so describe that axis as "based on the top N"
@@ -339,6 +406,10 @@ Shorthand (single-cohort) example:
 - Filter/order syntax is the same as `ga4_query.py` (`references/analysis-guide.md`).
 - **Dates must be absolute (`2026-06-01`) only.** The relative dates other reports accept
   (`28daysAgo`, `today`) are rejected by GA4 for cohorts.
+- **A requested offset whose window hasn't fully elapsed yet may come back with no row at
+  all** — indistinguishable from zero return users. The response's `note` says so when this
+  applies (e.g. offset 3 of a weekly cohort whose week 3 is still in progress); don't report
+  a missing recent offset as "0% retention."
 
 ## Funnel (Conversion/Drop-off) Report
 
@@ -363,14 +434,24 @@ Shorthand example:
   / `filter_expression` (full control).
 - `funnel_breakdown` (optional) splits step drop-off by a specific dimension (device,
   channel, etc.). **A breakdown can come back entirely `(not set)`** — the event fires
-  but the site never attaches that parameter. If a sub-report carries
+  but the app or site never attaches that parameter. If a sub-report carries
   `unset_dimensions.fully_unset` (or the top-level `note` names a tracking gap), that
   breakdown carries no information: report it as missing instrumentation, **not** as a
   conversion result. (The aggregate `RESERVED_TOTAL` rows mixed into a breakdown are
   excluded from this check; they are listed under `reserved_total_row_indexes`.)
   `funnel_visualization_type` (default `STANDARD_FUNNEL`; use `TRENDED_FUNNEL` for a
-  time-series trend) determines which sub-report the response fills in — see
-  `references/analysis-guide.md` for details.
+  time-series trend) decides whether `funnel_visualization` carries a `date` axis — **both
+  sub-reports are filled either way** — see `references/analysis-guide.md` for details. **A TRENDED funnel's daily trend can be
+  missing rows per step**, the same "GA4 drops a zero row" issue as a plain daily
+  series (see the bullet above) — check `funnel_visualization.missing_dates_by_step`
+  (or the top-level `note`) before averaging or charting the trend.
+- **`date_ranges` with 2 entries compares two periods**, the same as `ga4_query.py` —
+  GA4 attaches a `dateRange` dimension and treats it exactly like `funnel_breakdown`
+  (verified live), aggregate rows and all: expect `RESERVED_TOTAL` rows and apply the
+  same "exclude before totalling" guidance above. **Combining this with
+  `funnel_breakdown` also works** (verified live) — the two axes cross-product
+  (step × your breakdown × dateRange), and `reserved_total_row_indexes` correctly
+  catches a row that is RESERVED_TOTAL on *either* axis, no special handling needed.
 
 ## File Locations
 - `config.json` (`property_id`) and `token.json` are created and owned by the **ga-auth skill**.

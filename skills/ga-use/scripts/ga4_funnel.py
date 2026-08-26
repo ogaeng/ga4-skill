@@ -349,22 +349,49 @@ def build_funnel_request(property_id, spec):
 
 # ---- execution --------------------------------------------------------------
 
-def run_funnel_report(property_id, spec, client=None):
+def run_funnel_report(property_id, spec, client=None, platforms=None):
     if client is None:
         client = get_alpha_data_client()
     resp = client.run_funnel_report(build_funnel_request(property_id, spec))
-    # With breakdown, rows expand to step x breakdown value, so missing-step
-    # detection no longer applies.
-    step_names = None
-    if not spec.get("funnel_breakdown"):
-        step_names = [s.get("name") for s in spec.get("steps", []) if isinstance(s, dict)]
-    return shape_funnel_response(resp, step_names=step_names)
+    # step_names is always passed, breakdown or not. With breakdown, a step
+    # normally produces several rows (one per breakdown value, plus any
+    # RESERVED_TOTAL rows) — shape_funnel_response's own guard
+    # (`len(seen) == len(rows)`) already declines to report anything unless
+    # every row parses to a distinct step index, so a populated breakdown
+    # table naturally stays silent on this note without needing to be told
+    # about breakdown at all. The one case that guard *does* trust is the
+    # degenerate one this used to miss entirely: a totally empty table
+    # (0 rows) with a breakdown requested still had `seen == rows == 0`, but
+    # step_names was unconditionally suppressed for any breakdown funnel, so
+    # a completely empty breakdown response got no explanation whatsoever —
+    # not even the baseline "GA4 omits zero-reach rows" note a non-breakdown
+    # funnel gets. Verified live: an in-retention onboarding funnel with
+    # funnel_breakdown set and zero total rows came back with only the
+    # unrelated unsettled-ranges note, nothing about the missing steps.
+    step_names = [s.get("name") for s in spec.get("steps", []) if isinstance(s, dict)]
+    return shape_funnel_response(resp, step_names=step_names, platforms=platforms)
 
 
 # ---- CLI ----------------------------------------------------------------
 
 def main(argv=None):
-    run_cli(run_funnel_report, "GA4 Data API runFunnelReport(v1alpha)", argv)
+    # run_cli loads config itself, but only *after* calling the runner (it
+    # needs the runner's result before decorate_result can use cfg) — too
+    # late for shape_funnel_response's per-breakdown unset-dimension check,
+    # which runs inside the runner. Load it here too so a funnel_breakdown on
+    # a web-only dimension (e.g. landingPage) on an app-only property gets the
+    # same "expected, not a tracking gap" treatment ga4_query.py's top-level
+    # dimensions already get (see add_unset_dimension_note). A second small
+    # local file read, not an API call, so the duplication this project
+    # otherwise avoids (see run_cli's own comment) costs nothing real here.
+    from ga4_common import load_config
+    platforms = (load_config() or {}).get("platforms")
+
+    def runner(property_id, spec, client=None):
+        return run_funnel_report(property_id, spec, client=client, platforms=platforms)
+
+    run_cli(runner, "GA4 Data API runFunnelReport(v1alpha)", argv,
+            defaults_date_ranges=True)
 
 
 if __name__ == "__main__":

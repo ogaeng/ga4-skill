@@ -137,7 +137,8 @@ def run_report(property_id, spec, client=None):
 # ---- CLI ----------------------------------------------------------------
 
 def main(argv=None):
-    run_cli(run_report, "GA4 Data API runReport", argv, diagnose_compatibility=True)
+    run_cli(run_report, "GA4 Data API runReport", argv, diagnose_compatibility=True,
+            defaults_date_ranges=True)
 
 
 if __name__ == "__main__":

@@ -53,6 +53,13 @@ Instead, answer with **both endpoints + funnel verification**:
    entry → content view → conversion) with a funnel.
 - Combine: state clearly that only "the order within the same session" is verified,
   and point to GA4 UI exploration for cross-session journeys.
+- **App-only or mixed property**: `landingPagePlusQueryString` and `pagePath` are
+  web-stream dimensions — on an app-only property both read 100% `(not set)` (the
+  response's `unset_dimensions.platform_mismatched` says so), not a tracking gap. Use
+  `unifiedPagePathScreen` for step 1 and `unifiedScreenName` for step 2 instead — see
+  SKILL.md's Platform Context section for the full web/app/mixed breakdown, including
+  why `unifiedScreenName` being unset (unlike the page family) usually *is* a real gap
+  worth reporting, since apps commonly send screen tracking via custom events instead.
 
 ### Performance Summary ("How was last week?", "Give me an overview")
 1. **Summary query**: key metrics with no dimensions (`totalUsers`, `sessions`,
@@ -76,6 +83,12 @@ Instead, answer with **both endpoints + funnel verification**:
 2. **Combine with behavior**: check depth of consumption via events that occurred on
    the top pages (`pagePath` filter + `eventName` breakdown).
 - Combine: interpret view count (quantity) and behavior events (quality) side by side.
+- **App-only or mixed property**: swap `pagePath` for `unifiedScreenName` (screens) in
+  both steps — `pagePath` reads 100% `(not set)` there, which is a platform mismatch,
+  not a tracking gap (see the Platform Context section of SKILL.md). If the app's
+  content lives behind a custom event parameter instead of a screen name (e.g. a
+  content-ID parameter registered via ga-taxonomy), prefer that over `unifiedScreenName`
+  — it names the specific item, not just the screen it was viewed on.
 
 ### Comparing Behavioral Importance ("What's the most important behavior before conversion?", "What has the biggest impact on conversion?")
 1. **Confirm the conversion definition and scale**: query the conversion event and its
@@ -119,7 +132,7 @@ result.**
 | What you can't do | Alternative strategy |
 |---|---|
 | Path Exploration (reconstructing the raw page sequence) | Both endpoints (landing/conversion page) + funnel hypothesis verification. Point to GA4 UI exploration for cross-session journeys |
-| Page dimensions in funnel steps (`pagePath`, etc.) | Only event-based dimensions are allowed — proxy with an event that represents the page |
+| Page dimensions in funnel steps (`pagePath` causes a 400; no general rule for which others are excluded) | Proxy with an event that represents the page, or use a custom event parameter instead — those work fine as a step `field` (verified live, e.g. `customEvent:dol_type`), the restriction is specific fields, not "non-event dimensions" generally |
 | Raw session/user-level data | Answer with aggregated results, and point to a BigQuery integration if raw-level data is needed |
 | Most standard dimensions in realtime | Only use the valid realtime dimension/metric list in `analysis-guide.md` |
 

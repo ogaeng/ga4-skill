@@ -102,10 +102,31 @@ Metrics that count events, like `eventCount`, are safe to sum, but **metrics end
 session counts, rates, and averages must not be.** "How many users this month?" is the most
 common question asked, so this mistake fails silently with a plausible-looking number.
 
+> **`totalUsers` and `activeUsers` are not the same denominator.** `totalUsers` counts any user
+> who logged an event; `activeUsers` requires an engagement signal (an engaged session, or
+> `first_visit`/`first_open` with `engagement_time_msec`), so a user who opened the app without
+> generating any engagement counts in the first but not the second. Measured live over the same
+> 90-day window: `activeUsers` 99 vs `totalUsers` 124 — a 25% gap. GA4's own `*PerUser` metrics
+> (`sessionsPerUser`, `screenPageViewsPerUser`, ...) divide by `activeUsers`, not `totalUsers`
+> (measured: `sessions/activeUsers` matched `sessionsPerUser` to full float precision;
+> `sessions/totalUsers` did not). If you need a "per user" figure, use the metric GA4 already
+> computes rather than hand-dividing by whichever `~Users` metric happens to be in the response —
+> the two are not interchangeable and neither is "more correct" than the other, they answer
+> different questions.
+
 If the response carries `non_additive_metrics` and `note`, those metrics fall into this category.
 **If you need a true total, don't sum rows — query again for the same period with no `dimensions`.**
 (For pivot, `metric_aggregations: ["TOTAL"]` is another way to get an `aggregates` row —
 but only with 2 or more `pivots` entries; see the note under "Pivot" below.)
+
+> **Exception: `dauPerMau`/`dauPerWau`/`wauPerMau` break the "no dimensions = safe" rule above.**
+> These are rolling day-by-day ratios, and requesting one over a period longer than a day — even
+> with no `date` dimension, the one case every other non-additive metric here treats as a clean
+> total — returns GA4's own **sum of the daily values**, not a period ratio. Measured live, twice:
+> a 6-day `dauPerWau` query with no dimensions matched the same six days queried broken out by
+> `date` and summed by hand, to double-precision float accuracy. If the response's `note` names one
+> of these three, request the metric for a single day instead, or break it out by `date` and read
+> each day on its own — never trust the no-dimension aggregate for a multi-day period.
 
 ## Commonly used dimensions/metrics
 - Dimensions: `date`, `eventName`, `pagePath`, `deviceCategory`, `sessionSource`, `country`
@@ -238,6 +259,41 @@ Ascending order if `desc` is omitted. Top-N = `order_bys` (desc) combined with `
 Each entry takes **exactly one** of `metric` or `dimension` — putting both in one entry is rejected
 (it used to silently sort by the metric and drop the dimension). For a metric sort with a dimension
 tiebreak, use two entries: `[{"metric": "totalRevenue", "desc": true}, {"dimension": "itemName"}]`.
+
+Sorting by `dimension` uses GA4's default lexical order, which is wrong for a numeric-looking
+dimension that GA4 does **not** zero-pad — `hour` ("0".."23") and `minute` ("0".."59") sort as
+0, 1, 10, 11, ..., 19, 2, 20, ... under lexical order (measured live). This script requests GA4's
+NUMERIC order type automatically for those two, so `{"dimension": "hour"}` already comes back in
+the expected 0..23 order — no special handling needed on your end. (Every other numeric-looking
+dimension — `date`, `day`, `month`, `week`, `year`, `yearMonth`, the cohort `nth*` family — is
+zero-padded by GA4 and already sorts correctly either way.)
+
+`dayOfWeekName` has the same problem but no server-side fix: it's text ("Monday", "Friday", ...),
+so there's no NUMERIC reading of it, and GA4 rejects ordering by a dimension not in the request's
+`dimensions` list (so the calendar-correct key, `dayOfWeek`, can't be silently substituted without
+also injecting an extra column). Sorting by `dayOfWeekName` comes back Friday, Monday, Saturday,
+Sunday, Thursday, Tuesday, Wednesday (measured live) — for calendar order, add `dayOfWeek`
+(0=Sunday..6=Saturday) to `dimensions` and sort by that, keeping `dayOfWeekName` only for the
+display label. The response carries a `note` when this trap is hit.
+
+`appVersion` has the same problem and, unlike `dayOfWeekName`, no other dimension to substitute:
+GA4 sorts it as plain text, not semver, so a version with a two-digit part sorts ahead of one with
+a one-digit part in the same position regardless of numeric value. Measured live, filtered to
+`{0.9.0, 0.9.1, 0.10.0, 0.11.0}` and sorted by `appVersion`: `0.10.0, 0.11.0, 0.9.0, 0.9.1` — every
+`0.1x` release sorted ahead of every `0.9x` one. NUMERIC order type does **not** fix this either
+(measured: it produced a third, still-wrong order) — a multi-part version string isn't a single
+number. Do not trust an `order_bys`-sorted `appVersion` result for a version-history or
+"which version introduced this" answer; sort the rows yourself by parsing each version's
+dot-separated parts as integers. The response carries a `note` when this trap is hit.
+
+**This isn't limited to `hour`/`minute`/`dayOfWeekName`/`appVersion` — any numeric-looking string
+dimension can have the same problem, including custom ones, and this script has no way to know a
+custom dimension's semantics to fix it automatically.** Measured live: a `customUser:` count property
+(unpadded, app-defined) sorted by itself came back `1, 10, 102, 103, 11, 12, ..., 168, 169, 17,
+18, ...` — the exact same lexical-order scramble, just on a dimension this script cannot special-
+case the way it does `hour`/`minute`. Before trusting an order_bys result on any numeric-looking
+dimension not in the short list above, spot-check that the first several values actually increase
+(or decrease) the way you expect.
 
 ## Example runs
 ```bash
@@ -417,6 +473,15 @@ about and add up `cohortActiveUsers` across them yourself.
 ### Interpreting the response
 `rows` contains `cohort` (the shorthand default is `Cohort`; with `name` given it's that value; with multiple cohorts, each `name`), the Nth dimension (e.g. `cohortNthWeek`), and the metric. Nth=0 is the acquisition point itself (the day/week/month of signup), and Nth=1 is the value for users who returned in the following offset. To get a retention rate, compute `cohortActiveUsers / cohortTotalUsers` (at Nth=0) yourself.
 
+**A far offset can come back with no row at all if its window hasn't fully elapsed.** Measured
+live: a WEEKLY cohort acquired in a past week, requested with `offsets.end: 3` while offset 3's
+week was still in progress, silently dropped that offset's row — GA4 gives no error, and the
+gap looks identical to "zero users returned that week." The response's `note` flags this
+(`add_cohort_unsettled_note` in `ga4_reporting.py`, mirroring the `unsettled_ranges` check other
+reports get — that one only reads `date_ranges`, which cohort specs don't have). Don't report a
+missing recent offset as a retention number; wait for the window to fully pass, or narrow
+`offsets.end`.
+
 ### Common errors
 - A cohort `name` cannot start with `cohort_` (GA4 constraint). A violation is caught and explained locally before the API call.
 - Passing top-level `date_ranges` is rejected — cohort specifies the acquisition period via `date_range` (shorthand) or `cohort_spec.cohorts[].date_range` (full control).
@@ -459,7 +524,7 @@ Request spec:
 
 ### 3 ways to define a step
 - `event_name` (string): defines the step as a specific event occurring. Example: `"event_name": "purchase"`.
-- `field` (string) + `value` or `in_list`: based on a dimension value (string/list only, no numeric conditions). Fine-tune with `match_type` (default `EXACT`) and `case_sensitive` (default false). Example: `{"field": "eventName", "value": "add_to_cart"}`. Warning: funnel steps only allow event-based dimensions — a page dimension like `pagePath` causes a 400 error (see the limitations table in `analysis-recipes.md`).
+- `field` (string) + `value` or `in_list`: based on a dimension value (string/list only, no numeric conditions). Fine-tune with `match_type` (default `EXACT`) and `case_sensitive` (default false). Example: `{"field": "eventName", "value": "add_to_cart"}`. A **custom event parameter works fine here too** — verified live, `{"field": "customEvent:dol_type", "value": "..."}` returned a normal step with real completion/abandonment numbers, so this is not restricted to standard dimensions. Warning: some standard dimensions are specifically excluded — `pagePath` causes a 400 (`Field 'pagePath' is not currently supported inside segments & funnel steps`, see the limitations table in `analysis-recipes.md`); there is no general rule for predicting which others are, so treat a 400 naming a field as evidence for that field specifically, not proof that its whole category is unsupported.
 - `filter_expression` (object, full control): recursively combined with `and`/`or` (list) and `not` (single node), with leaves being `event_name` or `field` (same syntax as above). The syntax resembles `dimension_filter` (runReport), but it's a **funnel-specific type**, so it's a separate tree.
 
 ### Step options
@@ -467,14 +532,21 @@ Request spec:
 - `within_duration_seconds` (integer, optional): must be reached within this many seconds of the previous step to count. Example: `3600` counts only purchases made within 1 hour of adding to cart.
 
 ### funnel_visualization_type
-- `STANDARD_FUNNEL` (default): fills the response's `funnel_table` sub-report. An overall per-step aggregation table.
-- `TRENDED_FUNNEL`: fills `funnel_visualization` (trend over dates) in addition to `funnel_table`. Use this to see conversion trends over a period.
+- `STANDARD_FUNNEL` (default): fills `funnel_table`. **Also fills `funnel_visualization`** — measured live,
+  including with no `funnel_visualization_type` given at all — but with only `funnelStepName` as its dimension
+  (an overall per-step summary whose `activeUsers` values match `funnel_table`'s row for row when there's
+  no `funnel_breakdown` — but `funnel_visualization` only ever carries the `activeUsers` metric, never
+  `funnel_table`'s `funnelStepCompletionRate`/`funnelStepAbandonments`/`funnelStepAbandonmentRate`); it does
+  **not** carry a `date` breakdown. (An earlier version of this doc claimed STANDARD leaves `funnel_visualization`
+  empty — wrong, corrected after direct measurement.)
+- `TRENDED_FUNNEL`: adds a `date` dimension to `funnel_visualization`, turning it into an actual trend over
+  dates. Use this to see conversion trends over a period.
 
 ### funnel_breakdown
 Given as `{"dimension": "deviceCategory", "limit": 5}`, this splits per-step conversion/drop-off by that dimension (device, channel, etc.). `dimension` is required, `limit` is optional (uses the API default if omitted).
 
 ### Interpreting the response
-The two sub-reports `funnel_table` and `funnel_visualization` each consist of `dimension_headers`, `metric_headers`, `row_count`, and `rows`. With `STANDARD_FUNNEL` only `funnel_table` is filled; with `TRENDED_FUNNEL` both are. Each row holds the user count/rate for a step (and breakdown dimension value, if specified).
+The two sub-reports `funnel_table` and `funnel_visualization` each consist of `dimension_headers`, `metric_headers`, `row_count`, and `rows`. Both are filled under either `funnel_visualization_type` (measured live) — the difference is whether `funnel_visualization` carries a `date` dimension (`TRENDED_FUNNEL`) or not (`STANDARD_FUNNEL`, where its `dimension_headers` is `funnelStepName` only). With no `funnel_breakdown`, that `STANDARD_FUNNEL` `funnel_visualization`'s `activeUsers` values match `funnel_table`'s row for row, though `funnel_visualization` never carries `funnel_table`'s rate/abandonment metrics. With a `funnel_breakdown` present, `funnel_table` carries the full per-breakdown-value detail (plus `RESERVED_TOTAL` rows) while `funnel_visualization` stays a smaller, breakdown-blind overall-per-step summary — measured live: a 2-step funnel with a 3-value `platform` breakdown gave `funnel_table` 6 rows and `funnel_visualization` 2. Each row holds the user count/rate for a step (and breakdown dimension value, if specified — `funnel_table` only).
 
 ### Unsupported (excluded) features
 Even where the GA4 Data API supports the following, `ga4_funnel.py` does not accept them. Putting
@@ -484,7 +556,6 @@ is explained and it's blocked):
 - Request-level `dimension_filter` (runReport's overall filter) — only per-step filters are available.
 - `segments` (segment comparison).
 - `funnel_next_action` (next-action analysis).
-- Filtering on event parameter values (e.g. custom parameter value conditions) — `field` only supports standard dimensions.
 - Any other unknown key (including typos) is rejected the same way.
 
 ### Example run
@@ -611,6 +682,12 @@ property's timezone, which these scripts don't have — an off-by-one-day claim 
 be worse than the gap it closes. When exact day counts matter, state the range explicitly with
 absolute dates.
 
+The same check runs for a `yearMonth` breakdown, one granularity coarser — `missing_dates` then
+lists dropped months (`YYYYMM`) instead of days, and the note says "month(s)" instead of "day(s)".
+Measured live on a subscription app: a 12-month `purchaseRevenue` by `yearMonth` query returned
+only 4 rows (8 months had zero renewal revenue that period) — averaging over those 4 alone
+overstated the true monthly average by roughly 3x.
+
 ### `(not set)` ranks like a real value but isn't one (`unset_dimensions`)
 GA4 fills a dimension it received no value for with the literal string `(not set)`, which then
 sorts and ranks like any other row. Measured on a live property: **"top coupons by revenue" put
@@ -620,14 +697,21 @@ sorts and ranks like any other row. Measured on a live property: **"top coupons 
 The response carries `unset_dimensions` with two lists:
 - `partly_unset` — `(not set)` is mixed in with real values. **Never present it as the top item.**
   Exclude it from the ranking, or name it explicitly ("orders with no coupon").
-- `fully_unset` — no row has a value at all. The event is firing but the site never attaches that
-  parameter, so this is a **tracking gap**, not a breakdown. This is the parameter-level twin of
-  `uninstrumented_metrics` below, and it is how the parameter case gets caught: the event
-  inventory cannot see inside events, but an all-unset response gives it away.
+- `fully_unset` — no row has a value at all. The event is firing but the app or site never
+  attaches that parameter, so this is a **tracking gap**, not a breakdown. This is the
+  parameter-level twin of `uninstrumented_metrics` below, and it is how the parameter case gets
+  caught: the event inventory cannot see inside events, but an all-unset response gives it away.
 
   **Before calling `fully_unset` a tracking gap, check the platform.** A dimension
   that does not apply to this property's streams comes back entirely `(not set)`
-  even when the implementation is perfect.
+  even when the implementation is perfect. The response does this for you across
+  24 dimensions whenever config.json's `platforms` is on file — the 9-member page
+  family, `browser`/`browserVersion`, the 12-member Enhanced Measurement family
+  (web-stream), and `appVersion` (app-stream) — listing them under
+  `unset_dimensions.platform_mismatched`. It deliberately stays silent when
+  `platforms` is absent, when it contains `unknown` (an unclassified stream means
+  the list isn't a complete answer), and for anything outside those 24; apply the
+  reasoning below yourself in those cases.
 
   There are three families here, not two. `pagePath`, `pageTitle` and
   `landingPagePlusQueryString` are **web-stream** dimensions; `appVersion` is
@@ -668,27 +752,30 @@ sum"). If you need that split, run a properly filtered query for it.
 
 ### A zero that means "never tracked" (`uninstrumented_metrics`)
 "How much did we refund?" answered with "0" is the most damaging wrong answer in ecommerce
-analysis: no error, and a completely plausible number. GA4 only records a refund if the site sends
-a `refund` event, so a property that never implemented refund tracking reports `refundAmount` = 0
+analysis: no error, and a completely plausible number. GA4 only records a refund if the app or
+site sends a `refund` event, so a property that never implemented refund tracking reports `refundAmount` = 0
 forever — indistinguishable from a shop that genuinely refunded nothing.
 
 When a report is all-zero for a metric whose backing event has never been recorded (checked against
 ga-taxonomy's `.ga4/collected_events.json`), the response carries an `uninstrumented_metrics` key
 and leads its `note` with the explanation. **When you see that key, report a tracking gap, never a
-business result.** Say "this isn't being tracked — the site never sends the `refund` event", not
-"there were no refunds". The second one ends the conversation with a false fact.
+business result.** Say "this isn't being tracked — the app or site never sends the `refund`
+event", not "there were no refunds". The second one ends the conversation with a false fact.
 
 Metrics covered: refund, promotion (`view_promotion`/`select_promotion`), item list
 (`view_item_list`/`select_item`), cart, checkout, item view, and purchase-backed metrics.
 
 The key maps each metric to the **list** of events that could fill it. Most have exactly one, but a
 purchase on an app arrives as `in_app_purchase` or an `app_store_subscription_*` event, so
-`transactions` and `purchaseRevenue` name all four — quote the list rather than picking the first,
-or you will send an app marketer to instrument the wrong thing.
+**every purchase-backed metric** (`transactions`, `ecommercePurchases`, the revenue and item
+metrics, `itemsPurchased`, the purchaser metrics, `firstTimePurchasers`) names all four — quote
+the list rather than picking the first, or you will send an app marketer to instrument the wrong
+thing. The guard also stays silent for these metrics when the inventory shows *any* of the four
+fired: a zero then is a real zero for the period, not a tracking gap.
 
 If `.ga4/collected_events.json` is more than 30 days old, the note **hedges instead of asserting**
 ("may mean not tracked") and asks for a refresh. A months-old snapshot cannot support a present-tense
-claim that the site still does not send the event — tracking added since then would not appear in it.
+claim that the app or site still does not send the event — tracking added since then would not appear in it.
 Refresh with the ga-taxonomy skill, then re-read the answer.
 
 Two limits worth knowing. The check stays silent when `.ga4/collected_events.json` is absent (run
@@ -696,6 +783,53 @@ ga-taxonomy's event collection first) or describes a different property. And it 
 backed by a whole **event** — `shippingAmount`, `taxAmount` and `itemDiscountAmount` depend on
 *parameters inside* the purchase event, which the inventory cannot see, so a zero there is still
 ambiguous. If a marketer asks about those, check the taxonomy for the parameter before answering.
+
+### A zero because the stream doesn't exist here (`platform_mismatched_metrics`)
+A third reading of a zero metric, distinct from "never tracked" above: some metrics are backed by a
+GA4 Enhanced Measurement event that only exists on a **web** data stream (configured per stream in
+GA4 Admin, no app-stream equivalent at all) — `scrolledUsers` (users who fired the scroll event) is
+the one confirmed case, found by scanning all 86 standard metrics for a web-only Enhanced Measurement
+counterpart. Measured live on an app-only property: `scrolledUsers` read a bare 0 next to
+`activeUsers: 884` in the same response, with **no explanation at all** — it isn't in
+`EVENT_BACKED_METRICS`, so `uninstrumented_metrics` never considered it, and the platform check above
+only ever looked at dimensions until this was added.
+
+When the response carries `platform_mismatched_metrics`, say the metric can never be anything but 0
+on this property's stream type — not a tracking gap the team could fix by adding an event (there's
+nothing to add; the app SDK has no such event to send), and not a business zero either. The check
+only fires when the metric's actual value is 0 in this response; a nonzero value (a mixed property
+with a real web stream) is a genuine measurement.
+
+> **Not coded into `platform_mismatched_metrics`, but the same shape of trap: some Firebase
+> auto-collected *events* are OS-exclusive, not just stream-exclusive.** Measured live on an
+> app-only (iOS+Android) property, filtered by `operatingSystem`: `app_remove` and `app_clear_data`
+> both came back 100% Android across the whole event history (34 app versions, zero iOS rows for
+> either) — matching Firebase's documented behavior that both are Android-only automatically
+> collected events, with no iOS equivalent (iOS has no platform hook to observe an app removal or
+> a data clear). The control case confirms this isn't just how this app instruments things:
+> `app_update`/`os_update`, ordinary cross-platform auto-events, fired on both `iOS` and `Android`
+> in the same query shape. So `eventCount` for `app_remove` filtered to `operatingSystem = iOS`
+> reading 0 is not a tracking gap and not evidence nobody uninstalled on iOS — say so rather than
+> reporting it as either. This is a documentation note, not a coded check (unlike
+> `platform_mismatched_metrics`) — it is based on one property's measurement, matching Firebase's
+> own documented event list, not verified against a second property.
+
+### Revenue with zero purchases (`subscription_revenue`)
+The mirror image of the tracking gap: on an app whose commerce is app-store
+subscriptions, a report can show **real purchase revenue beside all-zero
+purchase counts**. GA4 counts the subscription events (`app_store_subscription_*`) into purchase
+revenue and into `transactions`, but not into `ecommercePurchases`, `totalPurchasers`,
+`firstTimePurchasers` or `itemsPurchased` (measured on a live app-only property: 196 renewals
+produced non-zero revenue and real transactions, with every purchase-count metric at 0).
+When a response carries a `purchaseRevenue`/`grossPurchaseRevenue` that is non-zero while every
+requested purchase-count/purchaser metric is 0, the response carries `subscription_revenue` (the
+revenue metrics concerned) and its `note` carries the explanation. (It does not necessarily lead:
+`uninstrumented_metrics` and `platform_mismatched_metrics` are applied after it and so land above
+it — deliberately, since both make the stronger claim that the figure is not a measurement at
+all.) Say the revenue is
+**recurring subscription revenue**, and never compute an average order value from it —
+`purchaseRevenue/ecommercePurchases` comes back 0 for this shape, which would read as
+zero-priced orders.
 
 > Warning: **`funnel_breakdown` mixes GA4's aggregate row in with the breakdown values.**
 > Measured live, a device breakdown came back as `RESERVED_TOTAL`=392, `mobile`=235,
@@ -711,7 +845,8 @@ ambiguous. If a marketer asks about those, check the taxonomy for the parameter 
 
 > Warning: **a `funnel_breakdown` can come back entirely `(not set)`.** Measured live, a
 > `payment_type` breakdown on `add_payment_info` returned every real row as `(not set)` — the
-> event fires but the site never attaches the parameter, so the breakdown carries no information.
+> event fires but the app or site never attaches the parameter, so the breakdown carries no
+> information.
 > The affected sub-report carries `unset_dimensions.fully_unset`, and the **top-level `note`
 > names it as a tracking gap**. Report it as missing instrumentation, not as a conversion result.
 > The aggregate `RESERVED_TOTAL` rows above are excluded from this check (counting them would
@@ -819,20 +954,22 @@ name the truncated axis explicitly. For example, if `pivot_axes[0]` is
 > boundary is often much nearer than it sounds.
 >
 > The response carries `beyond_retention_days` when the period reaches past it. Report that the
-> funnel cannot see that far and verify the events with `ga4_query.py` — and **ignore the
-> `steps_without_data` note in that case**, since it says GA4 omits zero-reach steps and would
-> confirm the wrong conclusion. **The key's absence is not an all-clear** — it is also absent when
-> the retention setting was never recorded. In that case an empty funnel carries a note saying the
-> check could not run; verify with `ga4_query.py` rather than reporting a zero, and re-select the
-> property with the ga-auth skill to record the setting.
+> funnel cannot see that far and verify the events with `ga4_query.py`. The `steps_without_data`
+> note is already softened in this case — it no longer flatly claims zero reach — but still lead
+> with the retention explanation rather than the missing-steps one. **The key's absence is not an
+> all-clear** — it is also absent when the retention setting was never recorded. In that case an
+> empty funnel carries a note saying the check could not run; verify with `ga4_query.py` rather
+> than reporting a zero, and re-select the property with the ga-auth skill to record the setting.
 
 Keys that appear only in funnel responses:
 
 | Key | Meaning |
 |---|---|
-| `steps_without_data` | Names of requested steps that **had no row in the response** (usually meaning zero users reached them) |
+| `steps_without_data` | Names of requested steps that **had no row in the response**. GA4 omits the row for a step zero users reached, but check `beyond_retention_days` first — when retention explains the emptiness, this note's wording is softened rather than asserting zero |
 | `beyond_retention_days` | How far the period reaches past the property's data retention. Present only when the retention setting is on file — its **absence is not proof the period is inside retention**. When the funnel is empty and the setting is unknown, the `note` says the check could not run; treat that as "verify with `ga4_query.py`", not as a clean bill of health |
-| `reserved_total_row_indexes` | Row indexes in a `funnel_breakdown` whose dimension is a `RESERVED_` value. `RESERVED_TOTAL` already equals the sum of the rows beside it, so adding everything up **doubles the total**; `RESERVED_(other)` is the opposite — the collapsed long tail, which belongs in a total but cannot be broken down further. Never report either as a category |
+| `reserved_total_row_indexes` | Row indexes in a `funnel_breakdown` (or a `dateRange` period comparison) whose dimension is a `RESERVED_` value. For a real breakdown dimension, `RESERVED_TOTAL` already equals the sum of the rows beside it, so adding everything up **doubles the total**; for a `dateRange` breakdown it's the opposite — a user active in more than one compared period is counted once in the total but once per period beside it, so the rows can sum to **more than** the total (measured live: neighbours 47+42 against a total of 75). `RESERVED_(other)` is a third case — the collapsed long tail, which belongs in a total but cannot be broken down further. Never report any of them as a category |
+| `missing_dates_by_step` (on `funnel_visualization`) | `{step name: [missing YYYYMMDD, ...]}` for a **TRENDED** funnel's per-step daily trend (`funnelStepName` x `date`). Same cause as `find_missing_dates` on a regular report — GA4 drops a day's row entirely when zero users reached that step that day — but computed per step rather than pooled across steps, since a date present for one step's trend does not mean it was present for another's. Measured live: a 2-step 14-day TRENDED funnel had step 1 missing 4 of 14 days with no note before this was added. A top-level pointer names the affected step(s); the days themselves are in this key and in `funnel_visualization`'s own `note` |
+| `metadata` (on either sub-report) | `{"sampling": true}` when GA4 answered that sub-report from a sampled subset. `FunnelSubReport` carries its own metadata — only `sampling_metadatas`, unlike a regular report's seven fields — and it used to be dropped during shaping, so a sampled funnel presented estimates as exact counts with no warning anywhere. It now runs through the same `_add_response_metadata` the other reports use, which also raises a **top-level** pointer (above the reserved-total and missing-date pointers: those say how to read a number, this says whether it can be quoted as exact at all) and makes `missing_dates_by_step` refuse — a gap in a sampled response may be a row that never came back rather than a day with a real zero |
 | `note` | A human-readable explanation of the above |
 
 Don't assert `steps_without_data` means "zero users" as fact — the API didn't say "zero", it simply
@@ -845,7 +982,11 @@ but when reporting, distinguish the observed fact (no row) from the conventional
 > identifies actual missing steps using the `"N. "` number in each row label, so the names in
 > `steps_without_data` can be trusted as-is.
 
-> Warning: **using `funnel_breakdown` disables missing-step detection.** Rows expand to step x
-> breakdown value, breaking the 1:1 label-to-step correspondence. So the absence of
-> `steps_without_data` on a breakdown funnel means **"not checked"**, not "nothing missing". If you
-> need to confirm empty steps, query again without breakdown.
+> Warning: **on a breakdown funnel, the absence of `steps_without_data` still means "not
+> confirmed", not "nothing missing"** — but not because the check is skipped. `step_names` is
+> now always passed (it used to be withheld for any breakdown funnel, which left an *empty*
+> breakdown funnel with no explanation at all). The guard is in the detection itself: a
+> populated breakdown table has several rows per step — one per breakdown value, sometimes plus
+> `RESERVED_TOTAL` rows — so the 1:1 label-to-step correspondence it needs doesn't hold and it
+> abandons the determination rather than name the wrong step. An empty breakdown funnel *does*
+> now populate the key. To confirm empty steps on a populated one, query again without breakdown.
